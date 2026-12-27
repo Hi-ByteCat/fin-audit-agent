@@ -1,0 +1,9 @@
+# 生成的数据集、数据库和图片
+data/
+# 少量真实票据照片含个人信息，永远不提交
+real_samples/
+
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
