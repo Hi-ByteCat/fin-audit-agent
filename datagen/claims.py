@@ -671,7 +671,10 @@ class ClaimGen:
 
     def m_E_ENTERTAIN_OVER(self, c, emp):
         inv = self.find(c, "vat_invoice")[0]
-        people = self.find(c, "approval_form")[0]["fields"]["people"]
+        forms = self.find(c, "approval_form")
+        if not forms:  # 与 E_ENTERTAIN_NO_APPROVAL 同时出现时没有人数可比，组合不成立
+            return False
+        people = forms[0]["fields"]["people"]
         self.set_invoice_total(c, inv, round_to(people * self.r.uniform(330, 520), 1))
         return True
 

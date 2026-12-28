@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image
 
 from . import normalize as N
-from .ocr import OCR, as_text
+from .ocr import OCR, as_layout_text, as_text, drop_watermark
 from .schemas import KINDS, SCHEMAS, describe, field_types
 from .vlm import VLM
 
@@ -80,8 +80,10 @@ def _overlap(line_box, box) -> float:
     x1, y1 = min(line_box[2], box[2]), min(line_box[3], box[3])
     if x1 <= x0 or y1 <= y0:
         return 0.0
-    area = (line_box[2] - line_box[0]) * (line_box[3] - line_box[1])
-    return (x1 - x0) * (y1 - y0) / max(1, area)
+    # 相对两者中较小的面积：宽 OCR 行盖住小表格格子、或小 OCR 片段落在大框里，都算附近
+    a = (line_box[2] - line_box[0]) * (line_box[3] - line_box[1])
+    b = (box[2] - box[0]) * (box[3] - box[1])
+    return (x1 - x0) * (y1 - y0) / max(1, min(a, b))
 
 
 def _sub_box(line: dict, start: int, end: int, length: int) -> list[int]:
@@ -95,13 +97,13 @@ def locate(value, ftype: str, lines: list[dict]) -> list[int] | None:
     """在 OCR 行里找值的位置；找到子串时按字符比例估计子框。"""
     if value is None or ftype == "bool":
         return None
-    v = N.text(value).replace("*", "")
+    v = N.ocr_key(value)
     if not v:
         return None
     typed = N.norm(ftype, value) if ftype in ("date", "money", "int", "ratio") else None
     best, best_score = None, -1.0
     for l in lines:
-        t = N.text(l["text"]).replace("*", "")
+        t = N.ocr_key(l["text"])
         i = t.find(v)
         if i >= 0:
             cand, score = _sub_box(l, i, i + len(v), len(t)), 2 + l["score"]
@@ -117,11 +119,11 @@ def locate(value, ftype: str, lines: list[dict]) -> list[int] | None:
 def _matches(ftype: str, value, lines: list[dict]) -> bool:
     if not lines:
         return False
-    joined = "".join(N.text(l["text"]) for l in lines).replace("*", "")
+    joined = "".join(N.ocr_key(l["text"]) for l in lines)
     if ftype in ("date", "money", "int", "ratio"):
         target = N.norm(ftype, value)
         return target is not None and any(target in N.values_in_text(ftype, l["text"]) for l in lines)
-    v = N.text(value).replace("*", "")
+    v = N.ocr_key(value)
     if not v:
         return False
     if ftype == "longtext":
@@ -148,12 +150,16 @@ class Extractor:
         return res
 
     # ── D0 ──
-    def d0(self, path: str | Path, kind: str | None = None) -> dict:
+    def d0(self, path: str | Path, kind: str | None = None, layout: bool = False) -> dict:
+        """layout=True 时每段 OCR 文字带上坐标（方案 D0-L）。"""
         path = Path(path)
+        method = "d0l" if layout else "d0"
+        fmt = ("按版面从上到下排列，每行开头的 y 是该行的纵坐标，每段文字前的 [x=…] 是它左边缘的横坐标，"
+               "横坐标相差大的文字分属不同栏目") if layout else "按版面从上到下排列，同一行的内容用空格隔开"
 
         def run():
-            lines = self.ocr.lines(path)
-            text = as_text(lines)
+            lines = drop_watermark(self.ocr.lines(path))
+            text = as_layout_text(lines) if layout else as_text(lines)
             usage = []
             k = kind
             if k is None:
@@ -165,14 +171,14 @@ class Extractor:
                 k = (obj or {}).get("kind", "vat_invoice")
             obj, res = self.vlm.chat_json([
                 {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": f"下面是对一张{KINDS[k]}做 OCR 识别得到的文字，按版面从上到下排列，同一行的内容用空格隔开。"
+                {"role": "user", "content": f"下面是对一张{KINDS[k]}做 OCR 识别得到的文字，{fmt}。"
                                             f"OCR 可能有错字、漏字或顺序错乱。请按原文转写下列字段，不存在的填 null：\n"
                                             f"{describe(k)}\n\nOCR 文字：\n{text}"}],
                 json_schema(k, False))
             usage.append(res["usage"])
             return {"kind": k, "raw": obj, "usage": usage, "finish": res["finish_reason"]}
 
-        r = self._cached("d0", path.stem if kind is None else f"{path.stem}.{kind}", run)
+        r = self._cached(method, path.stem if kind is None else f"{path.stem}.{kind}", run)
         fields = flatten(r["kind"], r["raw"], None)
         lines = self.ocr.lines(path)
         types = field_types(r["kind"])

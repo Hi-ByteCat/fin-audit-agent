@@ -17,6 +17,15 @@ def text(v) -> str:
     return s.strip("：:;；,，。.")
 
 
+# OCR 常见的形近字混淆，只用于“OCR 与模型读数是否一致”的比对，不改动抽取值
+_CONFUSABLE = str.maketrans({"O": "0", "o": "0", "D": "0", "Q": "0", "I": "1", "l": "1", "|": "1",
+                             "Z": "2", "S": "5", "B": "8", "G": "6"})
+
+
+def ocr_key(v) -> str:
+    return text(v).translate(_CONFUSABLE)
+
+
 def date(v) -> str | None:
     if v is None:
         return None

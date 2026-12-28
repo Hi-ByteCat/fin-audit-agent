@@ -398,8 +398,8 @@ def render_approval_form(f, seed):
 def render_contract(f, seed):
     W, H = 1240, 1754
     c = Canvas(W, H, (255, 255, 255), seed)
-    c.text((W // 2, 70), "采 购 合 同", 52, "serif_b", anchor="ma", field="title", value=f["title"])
-    c.text((W // 2, 150), f["title"], 26, fill=LABEL, anchor="ma")
+    c.text((W // 2, 70), "采 购 合 同", 52, "serif_b", anchor="ma")
+    c.text((W // 2, 150), f["title"], 26, fill=LABEL, anchor="ma", field="title", value=f["title"])
     c.kv(760, 200, "合同编号", f["contract_no"], 22, "contract_no")
     c.kv(90, 250, "甲方（采购方）", f["party_a"], 26, "party_a")
     c.kv(90, 300, "乙方（供应商）", f["party_b"], 26, "party_b")

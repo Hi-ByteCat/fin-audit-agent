@@ -1,7 +1,7 @@
 """单据理解评测：D0 / D1 / D2 的分类准确率、字段准确率、证据定位和置信度分层。
 
 用法：
-  python -m evaluation.docai --split test --methods d0,d1,d2 [--limit 50] [--workers 8] [--given-kind]
+  python -m evaluation.docai --split test --methods d0,d0l,d1,d2 [--limit 50] [--workers 8] [--given-kind]
 模型输出缓存在 data/cache/，重跑只重算指标。
 """
 from __future__ import annotations
@@ -71,6 +71,15 @@ def iou(a, b) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def center_hit(pred, gold, max_area_ratio: float = 3.0) -> bool:
+    """预测框包含标准框中心，且面积不超过标准框的若干倍：证据指向了这个值，而不是框住一大片。"""
+    cx, cy = (gold[0] + gold[2]) / 2, (gold[1] + gold[3]) / 2
+    if not (pred[0] <= cx <= pred[2] and pred[1] <= cy <= pred[3]):
+        return False
+    area = lambda b: max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return area(pred) <= max_area_ratio * area(gold)
+
+
 def score(item: dict, pred: dict) -> list[dict]:
     """逐字段比对，返回每个字段一条记录。分类错时用预测类型的字段，大多数字段会对不上。"""
     kind = item["kind"]
@@ -81,11 +90,12 @@ def score(item: dict, pred: dict) -> list[dict]:
         p = pred["fields"].get(name, {"value": None, "bbox": None}) if pred["kind"] == kind else {"value": None,
                                                                                                     "bbox": None}
         ok = N.equal(t, p.get("value"), g["value"])
-        hit = None
+        hit = chit = None
         if g["bbox"] and ok and t != "longtext":
             hit = bool(p.get("bbox")) and iou(p["bbox"], g["bbox"]) >= 0.5
+            chit = bool(p.get("bbox")) and center_hit(p["bbox"], g["bbox"])
         rows.append(dict(att_no=item["att_no"], kind=kind, capture=item["capture"], field=name, base=base_name(name),
-                         type=t, key=base_name(name) in KEY_FIELDS[kind], ok=ok, hit=hit, conf=p.get("conf"),
+                         type=t, key=base_name(name) in KEY_FIELDS[kind], ok=ok, hit=hit, chit=chit, conf=p.get("conf"),
                          pred=p.get("value"), gold=g["value"]))
     return rows
 
@@ -99,7 +109,8 @@ def summarize(method: str, items: list[dict], preds: dict, rows: list[dict]) -> 
     kind_acc = sum(preds[i["att_no"]]["kind"] == i["kind"] for i in items) / len(items)
     s = {"method": method, "attachments": len(items), "kind_accuracy": round(kind_acc, 4),
          "field_accuracy": rate(rows), "key_field_accuracy": rate(rows, lambda r: r["key"]),
-         "grounding_hit": rate(rows, attr="hit"),
+         "grounding_iou50": rate(rows, attr="hit"),
+         "grounding_center": rate(rows, attr="chit"),
          "by_capture": {c: rate(rows, lambda r, c=c: r["capture"] == c) for c in ("clean", "photo_mild", "photo_hard")},
          "key_by_capture": {c: rate(rows, lambda r, c=c: r["key"] and r["capture"] == c)
                             for c in ("clean", "photo_mild", "photo_hard")},
@@ -145,8 +156,8 @@ def main():
     for m in args.methods.split(","):
         def run(it, m=m):
             k = it["kind"] if args.given_kind else None
-            if m == "d0":
-                return ex.d0(it["path"], k)
+            if m in ("d0", "d0l"):
+                return ex.d0(it["path"], k, layout=m == "d0l")
             if m == "d1":
                 return ex.d1(it["path"], k)
             return ex.d2(it["path"], k)

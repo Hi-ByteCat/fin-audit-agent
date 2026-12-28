@@ -24,14 +24,16 @@ case "${1:-}" in
     source "$CONDA_BASE/etc/profile.d/conda.sh"
     conda activate "$ENV_NAME"
     echo "===== $(date '+%F %T') 启动 =====" >> logs/vlm.log
-    CUDA_VISIBLE_DEVICES="$GPU" nohup vllm serve "$MODEL_DIR" --served-model-name qwen3-vl-8b \
-      --host 127.0.0.1 --port "$PORT" --max-model-len 16384 --gpu-memory-utilization 0.88 \
+    # FlashInfer 采样算子要现场编译，会用到系统里的旧 nvcc；评测用贪心解码，不需要它
+    VLLM_USE_FLASHINFER_SAMPLER=0 CUDA_VISIBLE_DEVICES="$GPU" nohup vllm serve "$MODEL_DIR" --served-model-name qwen3-vl-8b \
+      --host 127.0.0.1 --port "$PORT" --max-model-len 8192 --gpu-memory-utilization 0.92 \
       --limit-mm-per-prompt '{"image": 1}' --max-num-seqs 16 >> logs/vlm.log 2>&1 &
     echo $! > "$PID_FILE"
+    echo "$GPU" > run/vlm.gpu
     echo -n "等待服务就绪"
     for _ in $(seq 1 180); do
       if curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null; then echo " 完成（GPU $GPU，端口 $PORT）"; exit 0; fi
-      if ! running; then echo " 进程已退出，日志末尾："; tail -20 logs/vlm.log; rm -f run/vlm.pid; exit 1; fi
+      if ! running; then echo " 进程已退出，日志末尾："; tail -20 logs/vlm.log; rm -f run/vlm.pid run/vlm.gpu; exit 1; fi
       echo -n "."; sleep 5
     done
     echo " 超时，见 logs/vlm.log"; exit 1 ;;
@@ -41,10 +43,11 @@ case "${1:-}" in
     kill -TERM "$pid"
     for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -0 "$pid" 2>/dev/null && kill -KILL "$pid"
-    rm -f run/vlm.pid
+    rm -f run/vlm.pid run/vlm.gpu
     echo "已停止" ;;
   status)
-    if running; then echo "运行中（PID $(cat "$PID_FILE")，端口 $PORT）"; else echo "未运行"; fi
+    [[ -f run/vlm.gpu ]] && GPU=$(cat run/vlm.gpu)
+    if running; then echo "运行中（PID $(cat "$PID_FILE")，GPU $GPU，端口 $PORT）"; else echo "未运行"; fi
     nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader -i "$GPU" ;;
   *) echo "用法：$0 start|stop|status"; exit 1 ;;
 esac

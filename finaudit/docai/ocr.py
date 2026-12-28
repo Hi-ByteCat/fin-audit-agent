@@ -38,8 +38,34 @@ class OCR:
         return out
 
 
-def as_text(lines: list[dict]) -> str:
-    """按行拼成文字：纵向位置相近的放在同一行，用空格分开。"""
+WATERMARK = "仿真样例·非真实票据"
+
+
+def drop_watermark(lines: list[dict]) -> list[dict]:
+    """去掉水印碎片：整段文字都是水印的一部分（OCR 常把水印识别成“仿真”“真样”“方真样例”等）。"""
+    import difflib
+    out = []
+    for l in lines:
+        t = l["text"].replace(" ", "").replace("·", "")
+        wm = WATERMARK.replace("·", "")
+        if len(t) <= 8 and (t in wm or difflib.SequenceMatcher(None, t, wm).find_longest_match(
+                0, len(t), 0, len(wm)).size >= max(2, len(t) - 1)):
+            continue
+        out.append(l)
+    return out
+
+
+def as_layout_text(lines: list[dict]) -> str:
+    """带坐标的版面文字：每行开头写 y，每段文字前写它左边缘的 x，让模型看得出左右分栏。"""
+    out = []
+    for r in _rows(lines):
+        y = int(sum((x["box"][1] + x["box"][3]) / 2 for x in r) / len(r))
+        segs = "  ".join(f"[x={x['box'][0]}] {x['text']}" for x in sorted(r, key=lambda x: x["box"][0]))
+        out.append(f"y={y}: {segs}")
+    return "\n".join(out)
+
+
+def _rows(lines: list[dict]) -> list[list[dict]]:
     rows: list[list[dict]] = []
     for l in sorted(lines, key=lambda l: (l["box"][1] + l["box"][3]) / 2):
         cy = (l["box"][1] + l["box"][3]) / 2
@@ -51,4 +77,9 @@ def as_text(lines: list[dict]) -> str:
                 last.append(l)
                 continue
         rows.append([l])
-    return "\n".join("  ".join(x["text"] for x in sorted(r, key=lambda x: x["box"][0])) for r in rows)
+    return rows
+
+
+def as_text(lines: list[dict]) -> str:
+    """按行拼成文字：纵向位置相近的放在同一行，用空格分开。"""
+    return "\n".join("  ".join(x["text"] for x in sorted(r, key=lambda x: x["box"][0])) for r in _rows(lines))

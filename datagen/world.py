@@ -58,7 +58,9 @@ def _unique_names(rng: random.Random, n: int) -> list[str]:
     while len(names) < n:
         given = rng.choice(GIVEN) + (rng.choice(GIVEN) if rng.random() < 0.7 else "")
         names.add(rng.choice(SURNAMES) + given)
-    return sorted(names, key=lambda _: rng.random())
+    out = sorted(names)  # 先排序：set 的遍历顺序随字符串哈希种子变化，每次运行都不同
+    rng.shuffle(out)
+    return out
 
 
 def build_world(rng: random.Random, n_employees: int = 200) -> World:
