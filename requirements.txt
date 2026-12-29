@@ -7,3 +7,13 @@ opencv-python-headless
 fastapi
 uvicorn
 pytest
+httpx
+# 单据理解：OCR
+rapidocr
+onnxruntime
+# 制度检索：分词、BM25、向量与重排模型（CPU 即可）
+jieba
+rank_bm25
+torch
+transformers
+# 视觉大模型服务（vLLM）装在单独的环境中，见 scripts/vlm.sh

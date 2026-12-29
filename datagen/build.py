@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from finaudit import db
 from . import capture, oracle
+from .oracle import INVOICE_KINDS
 from .catalog import INJECTION_TEXTS, weekday_between
 from .claims import HIDDEN_CODES, WRITTEN_CODES, ClaimGen
 from .render import render
@@ -250,6 +251,8 @@ def load_db(path: Path, world, history, claims, meta):
             for a in c["attachments"]:
                 s.add(db.Attachment(att_no=a["att_no"], claim_id=claim.id,
                                     file_path=f"dataset/images/{a['att_no']}.jpg", sha256=meta[a["att_no"]]["sha256"]))
+                if c["is_history"] and a["kind"] in INVOICE_KINDS:  # 已付款的历史单据，票号已登记
+                    s.add(db.ReimbursedInvoice(invoice_no=a["fields"]["invoice_no"], claim_id=claim.id))
         s.commit()
 
 
@@ -292,11 +295,20 @@ def main():
     ap.add_argument("--out", default="data")
     ap.add_argument("--seed", type=int, default=20261227)
     ap.add_argument("--workers", type=int, default=min(12, os.cpu_count() or 4))
+    ap.add_argument("--db-only", action="store_true", help="只重建数据库，沿用已渲染的图片（生成过程可复现）")
     args = ap.parse_args()
     t0 = time.time()
     out = Path(args.out)
     ds = out / "dataset"
     img_dir = ds / "images"
+    if args.db_only:
+        world, gen, history, claims, failures = generate(args.seed)
+        number(random.Random(args.seed + 1), history, claims)
+        meta = {a["att_no"]: {"sha256": hashlib.sha256((img_dir / f"{a['att_no']}.jpg").read_bytes()).hexdigest()}
+                for c in history + claims for a in c["attachments"]}
+        load_db(out / "finaudit.db", world, history, claims, meta)
+        print(f"数据库已重建：{len(history)} 张历史单据、{len(claims)} 张待审单据")
+        return
     if ds.exists():
         shutil.rmtree(ds)
     img_dir.mkdir(parents=True)

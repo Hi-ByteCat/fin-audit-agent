@@ -98,6 +98,15 @@ class InvoiceRecord(Base):
     status: Mapped[str] = mapped_column(String(8))  # 正常 / 作废 / 红冲
 
 
+class ReimbursedInvoice(Base):
+    """已报销发票台账：单据通过后登记票号，用于查重。"""
+    __tablename__ = "reimbursed_invoices"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    invoice_no: Mapped[str] = mapped_column(String(32), unique=True)
+    claim_id: Mapped[int] = mapped_column(ForeignKey("claims.id"))
+    registered_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 class Claim(Base):
     __tablename__ = "claims"
     id: Mapped[int] = mapped_column(primary_key=True)
