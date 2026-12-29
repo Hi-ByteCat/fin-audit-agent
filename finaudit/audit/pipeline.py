@@ -55,25 +55,37 @@ def audit_claim(session: Session, claim_no: str, parser: Parser, data_root: Path
     return r
 
 
+def stage(trace: list, name: str, label: str, **extra):
+    """在过程记录里写一个阶段标记；API 用它向页面实时推送进度。"""
+    trace.append({"type": "stage", "name": name, "label": label, **extra})
+
+
 def review_claim(session: Session, claim_no: str, parser: Parser, data_root: Path, mode: str = "rules",
-                 agents=None) -> tuple[dict, ClaimContext]:
-    """只读：完成审核，给出结论，不改写单据状态。"""
+                 agents=None, trace: list | None = None) -> tuple[dict, ClaimContext]:
+    """只读：完成审核，给出结论，不改写单据状态。trace 可传入带回调的列表，以便实时获取进度。"""
     t0 = time.time()
+    trace = [] if trace is None else trace
+    stage(trace, "parse", "材料解析")
     ctx = load_context(session, claim_no, parser, data_root)
     ws = Worksheet(claim_no, ctx.claim.subtype)
     usage: list[dict] = []
-    trace: list[dict] = []
     if mode == "llm_only":
+        stage(trace, "llm_only", "大模型自主审核")
         decision, reason, evidence = agents.llm_only(session, ctx, ws, usage, trace)
     else:
         parse_notes(ctx, ws)
+        stage(trace, "parse_done", "材料解析完成", attachments=len(ctx.docs), notes=list(ws.notes))
+        stage(trace, "rules", "规则核验")
         RuleEngine(session).run(ctx, ws)
+        stage(trace, "rules_done", "规则核验完成", total=len(ws.items), failed=len(ws.failed()),
+              uncertain=len(ws.uncertain()))
         if mode == "rules":
             decision, reason = decide_by_rules(ws)
             evidence = [e for i in ws.items for e in i.evidence if i.status != "pass"][:20] or \
                 [{"att_no": d.att_no} for d in ctx.docs]
         else:
             decision, reason, evidence = agents.review(session, ctx, ws, usage, trace)
+    stage(trace, "decided", "得出结论", decision=decision)
     return {"claim_no": claim_no, "decision": decision, "reason": reason, "evidence": evidence,
             "worksheet": ws.to_dict(),
             "flagged": sorted({i.code for i in ws.items if i.status == "fail"}),

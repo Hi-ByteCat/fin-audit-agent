@@ -283,8 +283,13 @@ class Agents:
         return TO_DECISION[name], args.get("reason", "")
 
     def review(self, session, ctx: ClaimContext, ws: Worksheet, usage: list, trace: list):
-        self.verify_agent(session, ctx, ws, usage, trace)
+        if ws.uncertain():
+            trace.append({"type": "stage", "name": "verify", "label": "交叉核验（工具核实无法确认的项）"})
+            self.verify_agent(session, ctx, ws, usage, trace)
+        trace.append({"type": "stage", "name": "policy", "label": "制度检索"})
         self.policy_agent(ctx, ws)
+        trace.append({"type": "stage", "name": "policy_done", "label": "制度检索完成", "clauses": list(ws.policies)})
+        trace.append({"type": "stage", "name": "decide", "label": "决策"})
         decision, reason = self.decide_agent(ctx, ws, usage, trace)
         evidence = [e for i in ws.items if i.status != PASS for e in i.evidence][:20]
         if decision == APPROVE:

@@ -8,6 +8,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# 前端依赖与打包产物
+web/node_modules/
+web/dist/
+
 # 运行时文件
 logs/
 run/

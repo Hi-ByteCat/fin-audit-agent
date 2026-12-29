@@ -167,6 +167,35 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
+class ReviewRecord(Base):
+    """一次审核的完整记录：结论、工作底稿、Agent 过程、token 用量。"""
+    __tablename__ = "review_records"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    claim_id: Mapped[int] = mapped_column(ForeignKey("claims.id"))
+    mode: Mapped[str] = mapped_column(String(16))
+    decision: Mapped[str] = mapped_column(String(24))
+    reason: Mapped[str] = mapped_column(Text)
+    worksheet: Mapped[dict] = mapped_column(JSON)
+    trace: Mapped[list] = mapped_column(JSON)
+    usage: Mapped[list] = mapped_column(JSON)
+    seconds: Mapped[float] = mapped_column(Float)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class HumanReview(Base):
+    """人工复核：对转人工单据的处理，或对 Agent 结论的抽检纠正。是自进化的数据来源。"""
+    __tablename__ = "human_reviews"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    claim_id: Mapped[int] = mapped_column(ForeignKey("claims.id"))
+    review_id: Mapped[int | None] = mapped_column(ForeignKey("review_records.id"), nullable=True)
+    agent_decision: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    human_decision: Mapped[str] = mapped_column(String(24))
+    comment: Mapped[str] = mapped_column(Text)
+    reviewer: Mapped[str] = mapped_column(String(32))
+    changed_status: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 def make_engine(path: str = ":memory:"):
     url = "sqlite://" if path == ":memory:" else f"sqlite:///{path}"
     engine = create_engine(url, future=True)
