@@ -314,7 +314,7 @@ def home():
             return {"claim_no": c.claim_no, "title": c.title, "subtype_label": SUBTYPE_ZH.get(c.subtype),
                     "employee": e.name, "total": c.total_amount, "status": c.status, "status_label": STATUS_ZH.get(c.status),
                     **({"decision": r.decision, "decision_label": H.DECISION_ZH.get(r.decision), "mode": MODE_ZH.get(r.mode),
-                        "reason": short(H.text(r.reason, claim_no_of), 90), "seconds": r.seconds,
+                        "reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of), "seconds": r.seconds,
                         "at": str(r.created_at)[:16]} if r else {})}
 
         recent = [brief(s.get(db.Claim, r.claim_id), r) for r in recs[:8]]
@@ -403,7 +403,7 @@ def list_claims(status: str | None = None, subtype: str | None = None, q: str | 
                           "attachments": len(c.attachments), "uploaded": any(a.att_no.startswith("UP") for a in c.attachments),
                           "running": c.claim_no in run,
                           "last_decision": r.decision if r else None, "last_mode": MODE_ZH.get(r.mode) if r else None,
-                          "last_reason": short(H.text(r.reason, claim_no_of), 60) if r else None})
+                          "last_reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of) if r else None})
         return {"total": total, "items": items}
 
 
@@ -447,7 +447,7 @@ def claim_detail(claim_no: str):
                             .order_by(db.ReviewRecord.id.desc())).all()
         out["reviews"] = [{"id": r.id, "mode": r.mode, "mode_zh": MODE_ZH.get(r.mode), "decision": r.decision,
                            "decision_label": H.DECISION_ZH.get(r.decision), "reason": r.reason,
-                           "reason_zh": H.text(r.reason, claim_no_of), "worksheet": H.worksheet(r.worksheet, claim_no_of, kinds),
+                           "reason_zh": H.text(r.reason, claim_no_of), "headline": H.headline(r.decision, r.worksheet, r.reason, claim_no_of), "worksheet": H.worksheet(r.worksheet, claim_no_of, kinds),
                            "trace": [{**ev, "zh": H.narrate(ev, claim_no_of)} for ev in r.trace], "seconds": r.seconds,
                            "llm_calls": len(r.usage), "tokens": sum(u.get("prompt_tokens", 0) + u.get("completion_tokens", 0)
                                                                      for u in r.usage),

@@ -124,6 +124,21 @@ function followLearn(jobId: string) {
 }
 onBeforeUnmount(() => stopLearn?.())
 
+// 审核意见卡片上的重点：需要看原票的字段（去重），完整说明默认收起
+const showFull = ref(false)
+const lookAt = computed(() => {
+  const seen = new Set<string>()
+  const out: Evidence[] = []
+  for (const i of review.value?.worksheet.items || []) {
+    if (i.status === 'pass') continue
+    for (const e of i.evidence) {
+      const k = `${e.att_no}.${e.field}`
+      if (e.field && !seen.has(k)) { seen.add(k); out.push(e) }
+    }
+  }
+  return out.slice(0, 6)
+})
+
 const trip = computed(() => c.value?.trip as Record<string, unknown> | null)
 const sumLines = computed(() => c.value?.lines.reduce((s, l) => s + l.amount, 0) || 0)
 const VERDICT_HINT: Record<string, string> = {
@@ -222,7 +237,15 @@ const VERDICT_HINT: Record<string, string> = {
                   <el-option v-for="(r, i) in c.reviews" :key="r.id" :value="i" :label="`第 ${c.reviews.length - i} 次 · ${r.mode_zh}`" />
                 </el-select>
               </div>
-              <div class="reason">{{ tech ? review.reason : review.reason_zh }}</div>
+              <div class="headline">{{ review.headline }}</div>
+              <div v-if="lookAt.length" class="look">
+                <span class="muted">{{ pendingHuman ? '请重点看原票上的' : '涉及原票上的' }}</span>
+                <el-button v-for="(e, k) in lookAt" :key="k" size="small" plain type="primary" @click="locate(e)">{{ e.field_label }}</el-button>
+              </div>
+              <div class="full-toggle">
+                <el-button text size="small" type="info" @click="showFull = !showFull">{{ showFull ? '收起' : '展开' }} AI 的完整说明 {{ showFull ? '▴' : '▾' }}</el-button>
+              </div>
+              <div v-if="showFull || tech" class="reason">{{ tech ? review.reason : review.reason_zh }}</div>
               <div class="row meta">
                 <span class="muted small">{{ review.mode_zh }} · 用时 {{ review.seconds.toFixed(1) }} 秒 · {{ shortTime(review.created_at) }}
                   <template v-if="tech && review.llm_calls"> · 调用大模型 {{ review.llm_calls }} 次，{{ (review.tokens / 1000).toFixed(1) }}k token</template></span>
@@ -321,7 +344,11 @@ const VERDICT_HINT: Record<string, string> = {
 .verdict.d-reject { background: #fef0f0; }
 .verdict.d-request_materials { background: #fdf6ec; }
 .v-label { font-weight: 600; }
-.reason { margin-top: 10px; line-height: 1.8; white-space: pre-wrap; }
+.headline { margin-top: 12px; font-size: 16px; font-weight: 600; line-height: 1.6; color: #1f2d3d; }
+.look { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; font-size: 13px; }
+.look .el-button { margin-left: 0; }
+.full-toggle { margin-top: 6px; margin-left: -8px; }
+.reason { margin-top: 4px; padding: 10px 12px; background: rgba(255, 255, 255, 0.7); border-radius: 6px; line-height: 1.8; color: var(--fa-text-2); font-size: 13px; white-space: pre-wrap; }
 .meta { margin-top: 8px; }
 .clause { margin-bottom: 12px; }
 .clause-text { margin-top: 4px; line-height: 1.7; color: var(--fa-text-2); white-space: pre-wrap; }

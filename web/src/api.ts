@@ -99,6 +99,7 @@ export interface ReviewInfo {
   decision_label: string
   reason: string
   reason_zh: string
+  headline: string
   worksheet: Worksheet
   trace: TraceEvent[]
   seconds: number

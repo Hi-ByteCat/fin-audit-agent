@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api, type ClaimRow } from '../api'
-import { DECISION_LABEL, DECISION_TYPE, STATUSES, STATUS_TYPE, SUBTYPES, money } from '../utils'
+import { DECISION_LABEL, STATUSES, STATUS_TYPE, SUBTYPES, money } from '../utils'
 
 const route = useRoute()
 const router = useRouter()
@@ -84,8 +84,8 @@ const title = computed(() => (f.status === 'pending_human' ? '人工复核' : '�
           <template #default="{ row }"><span class="mono">{{ row.claim_no }}</span><el-tag v-if="row.uploaded" size="small" type="primary" effect="plain" style="margin-left: 4px">新</el-tag></template>
         </el-table-column>
         <el-table-column prop="subtype_label" label="类型" width="100" />
-        <el-table-column prop="title" label="事由" min-width="200" show-overflow-tooltip />
-        <el-table-column label="报销人" width="150"><template #default="{ row }">{{ row.employee }} <span class="muted">· {{ row.department }}</span></template></el-table-column>
+        <el-table-column prop="title" label="事由" min-width="190" show-overflow-tooltip />
+        <el-table-column label="报销人" width="110"><template #default="{ row }"><div>{{ row.employee }}</div><div class="muted small">{{ row.department }}</div></template></el-table-column>
         <el-table-column label="金额" width="120" align="right"><template #default="{ row }"><span class="num">{{ money(row.total) }}</span></template></el-table-column>
         <el-table-column prop="submit_date" label="提交日期" width="105" />
         <el-table-column label="状态" width="110">
@@ -94,11 +94,11 @@ const title = computed(() => (f.status === 'pending_human' ? '人工复核' : '�
             <el-tag v-else :type="STATUS_TYPE[row.status]" size="small">{{ row.status_label }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="审核意见" min-width="230">
+        <el-table-column label="审核意见" min-width="260">
           <template #default="{ row }">
             <template v-if="row.last_decision">
-              <el-tag :type="DECISION_TYPE[row.last_decision]" size="small" effect="plain">{{ row.last_mode }}：{{ DECISION_LABEL[row.last_decision] }}</el-tag>
-              <div class="muted small reason">{{ row.last_reason }}</div>
+              <div class="reason" :class="`d-${row.last_decision}`">{{ row.last_reason }}</div>
+              <div class="muted small">{{ row.last_mode }}：{{ DECISION_LABEL[row.last_decision] }}</div>
             </template>
             <span v-else class="muted">—</span>
           </template>
@@ -113,6 +113,8 @@ const title = computed(() => (f.status === 'pending_human' ? '人工复核' : '�
 <style scoped>
 .small { font-size: 12px; }
 .hint { background: #fdf6ec; border-color: #faecd8; color: #8a6d3b; margin-bottom: 16px; }
-.reason { margin-top: 2px; line-height: 1.5; }
+.reason { line-height: 1.5; font-size: 13px; }
+.reason.d-reject { color: #c45656; }
+.reason.d-request_materials, .reason.d-escalate { color: #b88230; }
 :deep(.clickable) { cursor: pointer; }
 </style>

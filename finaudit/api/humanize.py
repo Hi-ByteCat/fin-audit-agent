@@ -127,6 +127,34 @@ def worksheet(ws: dict, claim_no_of=None, kinds: dict | None = None) -> dict:
             "notes_zh": [text(n, claim_no_of) for n in ws.get("notes", [])]}
 
 
+def _names(items: list[dict], limit: int = 2) -> str:
+    seen = []
+    for i in items:
+        t = i["title"] if not i["code"].startswith("LLM_") else "AI 补充发现的问题"
+        if t not in seen:
+            seen.append(t)
+    return "、".join(seen[:limit]) + (f" 等 {len(seen)} 项" if len(seen) > limit else "")
+
+
+def headline(decision: str, ws: dict | None, reason: str | None = None, claim_no_of=None) -> str:
+    """一句话说清结论的原因：列表和工作台上显示，比大模型的整段说明好扫读。"""
+    items = (ws or {}).get("items") or []
+    if not items:
+        r = text(reason, claim_no_of)
+        return r[:40] + ("…" if len(r) > 40 else "")
+    fail = [i for i in items if i["status"] == "fail"]
+    unc = [i for i in items if i["status"] == "uncertain"]
+    parts = []
+    if fail:
+        parts.append("不符合：" + _names(fail))
+    if unc:
+        parts.append("待确认：" + _names(unc))
+    if parts:
+        return "；".join(parts)
+    fixed = sum(1 for i in items if i.get("highlight"))
+    return f"{len(items)} 项检查全部符合" + (f"，其中 {fixed} 项经 AI 核实" if fixed else "")
+
+
 def _rules_summary(e: dict) -> str:
     bad = []
     if e.get("failed"):

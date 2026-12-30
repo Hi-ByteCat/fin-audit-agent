@@ -82,7 +82,7 @@ async function resetAll() {
               <b>{{ c.title }}</b><span class="muted small">{{ c.employee }} · {{ c.subtype_label }}</span>
               <span class="spacer" /><span class="num">{{ money(c.total) }}</span>
             </div>
-            <div v-if="c.reason" class="muted small reason">AI：{{ c.reason }}</div>
+            <div v-if="c.reason" class="reason">{{ c.reason }}</div>
           </div>
         </div>
         <div class="card">
@@ -95,7 +95,8 @@ async function resetAll() {
               <span class="spacer" />
               <el-tag :type="STATUS_TYPE[c.status]" size="small" effect="plain">{{ c.status_label }}</el-tag>
             </div>
-            <div class="muted small reason">{{ c.mode }} · {{ c.seconds.toFixed(1) }} 秒 · {{ c.reason }}</div>
+            <div class="reason">{{ c.reason }}</div>
+            <div class="muted small">{{ c.mode }} · {{ c.seconds.toFixed(1) }} 秒 · {{ c.at.slice(5) }}</div>
           </div>
         </div>
       </div>
@@ -119,5 +120,6 @@ async function resetAll() {
 .li { padding: 10px 4px; border-top: 1px solid #f0f2f5; }
 .li:hover { background: #fafbfc; }
 .li .row { gap: 8px; }
-.reason { margin-top: 4px; line-height: 1.6; }
+.reason { margin: 6px 0 2px; font-size: 13px; color: var(--fa-text-2); line-height: 1.6; }
+.li { padding: 12px 6px; }
 </style>

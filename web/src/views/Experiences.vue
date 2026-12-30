@@ -56,15 +56,13 @@ const replayText = (e: Experience) => {
       <el-button size="small" :disabled="busy" @click="preset('empty')">清空，从头学</el-button>
     </div>
 
-    <el-alert type="info" :closable="false" show-icon class="intro">
-      <template #title>
-        制度写不全，资深审核员常按“没写进制度的规矩”退单。审核员纠正 AI 的结论后，系统会：
-        <b>① 分析原因</b>（识别错了、制度已有规定，还是缺一条规矩）→
-        <b>② 提炼经验</b>（写成可以自动核对的检查）→
-        <b>③ 回放验证</b>（在已审单据上重跑，必须修正这张单据，而且不能让任何原本判对的单据变错）→ 才生效。
-        生效后持续统计帮对、帮倒忙的次数，帮倒忙多了自动下线。
-      </template>
-    </el-alert>
+    <div class="flow">
+      <div class="step"><span class="n">1</span><div><b>审核员纠正</b><span>AI 的结论被改，并写明理由</span></div></div>
+      <div class="step"><span class="n">2</span><div><b>分析原因</b><span>看错票、制度已有规定，还是缺一条规矩</span></div></div>
+      <div class="step"><span class="n">3</span><div><b>提炼经验</b><span>写成可以自动核对的检查</span></div></div>
+      <div class="step"><span class="n">4</span><div><b>回放验证</b><span>在已审单据上重跑，修正这张、不弄错别的</span></div></div>
+      <div class="step"><span class="n">5</span><div><b>生效并跟踪</b><span>帮倒忙多了自动下线</span></div></div>
+    </div>
     <el-alert v-if="data.learning.length" type="warning" :closable="false" show-icon title="正在从一次复核中学习…" class="intro" />
 
     <el-tabs v-model="tab">
@@ -79,16 +77,20 @@ const replayText = (e: Experience) => {
             <span class="muted small mono">{{ e.code }} · 第 {{ e.version }} 版</span>
             <el-button size="small" text type="danger" :disabled="busy" @click="setStatus(e, 'retired')">下线</el-button>
           </div>
-          <div class="cond">有问题的情况：{{ e.condition }}</div>
-          <div class="row stats">
-            <span>触发 <b>{{ e.applied }}</b> 次</span>
-            <span>帮对 <b class="good">{{ e.helped }}</b></span>
-            <span>帮倒忙 <b :class="{ bad: e.hurt }">{{ e.hurt }}</b></span>
-            <span class="muted">{{ replayText(e) }}</span>
-          </div>
-          <div class="muted small">来自复核：
+          <div class="body">
+            <div>
+              <div class="cond">{{ e.condition }}</div>
+              <div class="muted small">回放验证：{{ replayText(e) }}</div>
+              <div class="muted small">来自复核：
             <span v-for="(c, i) in e.source_cases" :key="c.claim_no">{{ i ? '、' : '' }}{{ c.claim_no }}（{{ c.title }}）</span>
             · {{ e.updated_at }}
+              </div>
+            </div>
+            <div class="nums">
+              <div><b>{{ e.applied }}</b><span>触发</span></div>
+              <div><b class="good">{{ e.helped }}</b><span>帮对</span></div>
+              <div><b :class="{ bad: e.hurt }">{{ e.hurt }}</b><span>帮倒忙</span></div>
+            </div>
           </div>
           <div v-if="tech" class="tech">
             <div class="muted small">可执行检查（为 True 表示有问题）</div>
@@ -166,8 +168,17 @@ const replayText = (e: Experience) => {
 .exp { padding: 14px 16px; margin-bottom: 10px; }
 .exp .row { gap: 8px; align-items: center; }
 .exp .t { font-size: 15px; }
-.cond { margin: 6px 0; color: #303133; }
-.stats { gap: 16px; font-size: 13px; margin-bottom: 4px; }
+.flow { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 16px; }
+.step { display: flex; gap: 10px; align-items: flex-start; background: #fff; border: 1px solid var(--fa-border); border-radius: 8px; padding: 10px 12px; }
+.step .n { flex: none; width: 22px; height: 22px; border-radius: 50%; background: #409eff; color: #fff; font-size: 12px; display: grid; place-items: center; }
+.step b { display: block; font-size: 14px; margin-bottom: 2px; }
+.step span:not(.n) { font-size: 12px; color: var(--fa-text-3); line-height: 1.5; }
+.body { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; align-items: center; margin-top: 8px; }
+.body .small { margin-top: 4px; }
+.cond { color: #303133; font-size: 14px; line-height: 1.6; }
+.nums { display: flex; gap: 22px; text-align: center; }
+.nums b { display: block; font-size: 20px; font-weight: 600; }
+.nums span { font-size: 12px; color: var(--fa-text-3); }
 .good { color: #67c23a; }
 .bad { color: #f56c6c; }
 .dim { opacity: 0.85; }
