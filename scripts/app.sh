@@ -13,6 +13,11 @@ case "${1:-}" in
     if running; then echo "已在运行（PID $(cat "$PID_FILE")）"; exit 0; fi
     [ -d web/dist ] || (cd web && npm install --no-audit --no-fund && npm run build)
     if ss -ltn | grep -q "127.0.0.1:$PORT "; then echo "端口 $PORT 已被其他程序占用"; exit 1; fi
+    # 在项目的 conda 环境里运行（APP_CONDA_ENV，默认 fin-audit）
+    CONDA_BASE="${CONDA_BASE:-$(conda info --base 2>/dev/null || echo /usr/local/anaconda3)}"
+    # shellcheck disable=SC1091
+    source "$CONDA_BASE/etc/profile.d/conda.sh"
+    conda activate "${APP_CONDA_ENV:-fin-audit}"
     # nohup 直接 exec 成 python，$! 就是服务进程本身
     CUDA_VISIBLE_DEVICES="" nohup python -m finaudit.api --port "$PORT" > logs/api.log 2>&1 < /dev/null &
     echo $! > "$PID_FILE"
