@@ -203,6 +203,15 @@ bash scripts/app.sh start     # 首次会安装前端依赖并打包；只监听
 bash scripts/app.sh stop
 ```
 
+不用 DeepSeek 时，可以让本地的 Qwen3-VL-8B 同时承担识别和审核：一张 24G 卡、和别人共用时用 FP8 加载（约占 16G），再把文本大模型指向它。
+
+```bash
+VLM_GPU=6 VLM_MEM=0.66 VLM_QUANT=fp8 bash scripts/vlm.sh start
+LLM_BASE_URL=http://127.0.0.1:18710/v1 LLM_MODEL=qwen3-vl-8b LLM_API_KEY=local bash scripts/app.sh start
+```
+
+8B 模型比 DeepSeek 弱：20 张试跑中，成文规则口径判对 15 张（DeepSeek 20 张全对），主要错在把“退回补材料”判成驳回，以及凭空认定缺材料。
+
 在自己电脑上先开 SSH 端口转发 `ssh -N -L 18720:127.0.0.1:18720 <服务器>`，再打开 http://localhost:18720 。接口文档在 `/api/docs`。
 
 面向财务共享中心的审核员，页面上用财务的说法，不出现代码和英文；右上角打开“技术细节”可以看到核验项编号、AI 调用的工具和参数、识别可靠度。
