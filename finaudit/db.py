@@ -196,6 +196,65 @@ class HumanReview(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
+class Experience(Base):
+    """经验库中的一条经验：从人工复核的纠正中提炼，回放验证通过后生效。"""
+    __tablename__ = "experiences"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    code: Mapped[str] = mapped_column(String(16), unique=True)       # EXP-001
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    title: Mapped[str] = mapped_column(String(128))                  # 检查内容，写法同核验项，如“酒店在出差城市”
+    condition: Mapped[str] = mapped_column(Text)                     # 什么情况下有问题（自然语言）
+    action: Mapped[str] = mapped_column(String(24))                  # reject / request_materials
+    subtypes: Mapped[list] = mapped_column(JSON)
+    check: Mapped[str | None] = mapped_column(Text, nullable=True)   # 可执行检查；写不成时为空，只作为文字提示
+    status: Mapped[str] = mapped_column(String(16))                  # candidate / active / retired / rejected
+    source_cases: Mapped[list] = mapped_column(JSON, default=list)
+    applied: Mapped[int] = mapped_column(Integer, default=0)
+    helped: Mapped[int] = mapped_column(Integer, default=0)
+    hurt: Mapped[int] = mapped_column(Integer, default=0)
+    replay: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 最近一次回放验证的报告
+    history: Mapped[list] = mapped_column(JSON, default=list)        # 以前的版本
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class LibraryVersion(Base):
+    """经验库的版本快照：每次有经验生效、修订、下线或回滚都记一版，可以回滚到任意一版。"""
+    __tablename__ = "experience_library_versions"
+    id: Mapped[int] = mapped_column(primary_key=True)   # 即版本号
+    note: Mapped[str] = mapped_column(Text)
+    snapshot: Mapped[list] = mapped_column(JSON)          # [{code, version, status, title, condition, action, subtypes, check}]
+    processed: Mapped[int] = mapped_column(Integer, default=0)  # 当时已处理的单据数，用于画学习曲线
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class EvolutionEvent(Base):
+    """每张单据审完、经人工确认或纠正后的记录：既是回放验证的样本，也记下这次反馈引起了什么变化。"""
+    __tablename__ = "evolution_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    claim_no: Mapped[str] = mapped_column(String(32))
+    system_decision: Mapped[str] = mapped_column(String(24))
+    final_decision: Mapped[str] = mapped_column(String(24))
+    comment: Mapped[str] = mapped_column(Text, default="")
+    fired: Mapped[list] = mapped_column(JSON, default=list)      # 本次触发（判为有问题）的经验
+    attribution: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    outcome: Mapped[str] = mapped_column(Text, default="")      # 这次反馈的处理结果，给人看
+    detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class CaseMemory(Base):
+    """E1 对照组：把人工纠正原样存下来，审核时检索相似案例给大模型参考。"""
+    __tablename__ = "case_memory"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    claim_no: Mapped[str] = mapped_column(String(32))
+    subtype: Mapped[str] = mapped_column(String(16))
+    summary: Mapped[str] = mapped_column(Text)
+    decision: Mapped[str] = mapped_column(String(24))
+    comment: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 def make_engine(path: str = ":memory:"):
     url = "sqlite://" if path == ":memory:" else f"sqlite:///{path}"
     engine = create_engine(url, future=True)

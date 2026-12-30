@@ -99,12 +99,30 @@ async function submitHuman() {
     ElMessage.success(r.changed_status ? '已提交复核结论' : '已记录你的意见（单据状态不变）')
     human.comment = ''
     await load()
+    if (r.learn_job) followLearn(r.learn_job)
   } catch (e) {
     ElMessage.error((e as Error).message)
   } finally {
     humanBusy.value = false
   }
 }
+
+// 复核之后系统从这次复核中学习：实时显示分析原因、提炼经验、回放验证的过程
+const learnEvents = ref<TraceEvent[]>([])
+const learning = ref(false)
+let stopLearn: (() => void) | undefined
+function followLearn(jobId: string) {
+  learnEvents.value = []
+  learning.value = true
+  stopLearn = watchJob(jobId, (ev) => {
+    learnEvents.value.push(ev)
+    if (ev.type === 'evolve_done' || ev.type === 'error') {
+      learning.value = false
+      if (ev.type === 'error') ElMessage.error(String(ev.message))
+    }
+  })
+}
+onBeforeUnmount(() => stopLearn?.())
 
 const trip = computed(() => c.value?.trip as Record<string, unknown> | null)
 const sumLines = computed(() => c.value?.lines.reduce((s, l) => s + l.amount, 0) || 0)
@@ -263,6 +281,15 @@ const VERDICT_HINT: Record<string, string> = {
             </div>
           </div>
 
+          <div v-if="learnEvents.length || learning" class="card learn">
+            <div class="card-title">从这次复核中学习
+              <span class="muted" style="font-weight: 400; font-size: 12px">结论被纠正时，系统分析原因，必要时提炼一条经验，经回放验证后才生效</span>
+              <span class="spacer" />
+              <router-link to="/experiences" class="small">去经验库看看 →</router-link>
+            </div>
+            <TraceTimeline :events="learnEvents" :running="learning" running-text="正在学习…" />
+          </div>
+
           <div v-if="c.audit_logs.length" class="card">
             <div class="card-title">处理记录</div>
             <el-timeline>
@@ -304,4 +331,5 @@ const VERDICT_HINT: Record<string, string> = {
   .layout { grid-template-columns: 1fr; }
   .att { grid-template-columns: 1fr; }
 }
+.learn .card-title { display: flex; align-items: baseline; gap: 8px; }
 </style>

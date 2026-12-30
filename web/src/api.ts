@@ -141,6 +141,24 @@ export interface QuickCheck {
   suggest?: string
 }
 
+export interface Experience {
+  code: string; version: number; status: string; status_zh: string; title: string; condition: string; action: string
+  action_zh: string; subtypes: string[]; subtypes_zh: string[]; check: string | null; applied: number; helped: number; hurt: number
+  source_cases: { claim_no: string; title: string }[]; replay: Record<string, unknown>
+  history: { version?: number; why: string; check?: string | null }[]; created_at: string; updated_at: string
+}
+export interface EvolutionOverview {
+  version: number; cases: number; history_cases: number; corrections: number; experiences: Experience[]
+  versions: { version: number; note: string; active: number; processed: number; codes: string[]; at: string }[]
+  events: { claim_no: string; history: boolean; system: string; final: string; comment: string; fired: string[]
+    attribution: string | null; attribution_zh: string; outcome: string; at: string }[]
+  learning: string[]
+}
+export interface EvolveRun {
+  tag: string; label: string; desc: string; mode: string; stream: number; stream_errors: number; noisy: number | null
+  experiences: Record<string, number>; llm_calls: number | null; tokens: number
+  points: { x: number; active: number | null; test?: Record<string, any>; hidden_test?: Record<string, any> }[]
+}
 export interface Employee { emp_no: string; name: string; department: string; title: string; grade: number; base_city: string }
 
 export interface Line { category: string; description: string; amount: number | null; date: string | null; days?: number | null; attachment_no?: string | null }
@@ -165,7 +183,11 @@ const enc = encodeURIComponent
 export const api = {
   health: () => request<{ ok: boolean; llm: boolean; agents_ready: boolean; vlm: boolean }>('/api/health'),
   home: () => request<Record<string, any>>('/api/home'),
-  metrics: () => request<{ evals: Record<string, any>[] }>('/api/metrics'),
+  metrics: () => request<{ evals: Record<string, any>[]; evolution: EvolveRun[] }>('/api/metrics'),
+  evolution: () => request<EvolutionOverview>('/api/evolution'),
+  expStatus: (code: string, status: string) => post<{ ok: boolean }>(`/api/evolution/experiences/${enc(code)}/status`, { status }),
+  rollback: (v: number) => post<{ ok: boolean }>(`/api/evolution/rollback/${v}`),
+  preset: (kind: string) => post<{ ok: boolean }>(`/api/evolution/preset/${enc(kind)}`),
   claims: (params: Record<string, string | number | boolean | undefined>) => {
     const q = new URLSearchParams()
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, String(v))
@@ -174,7 +196,7 @@ export const api = {
   claim: (no: string) => request<ClaimDetail>(`/api/claims/${enc(no)}`),
   review: (no: string, mode: string) => post<{ job_id: string }>(`/api/claims/${enc(no)}/review`, { mode }),
   human: (no: string, body: { decision: string; comment: string; reviewer: string }) =>
-    post<{ ok: boolean; changed_status: boolean; status: string }>(`/api/claims/${enc(no)}/human`, body),
+    post<{ ok: boolean; changed_status: boolean; status: string; learn_job: string | null }>(`/api/claims/${enc(no)}/human`, body),
   reset: (no: string) => post<{ ok: boolean }>(`/api/claims/${enc(no)}/reset`),
   resetAll: () => post<{ ok: boolean }>('/api/admin/reset'),
   upload: async (file: File) => {
@@ -203,7 +225,7 @@ export function watchJob(jobId: string, onEvent: (e: TraceEvent) => void): () =>
   es.onmessage = (m) => {
     const ev = JSON.parse(m.data) as TraceEvent
     onEvent(ev)
-    if (ev.type === 'done' || ev.type === 'error') es.close()
+    if (ev.type === 'done' || ev.type === 'error' || ev.type === 'evolve_done') es.close()
   }
   es.onerror = () => es.close()
   return () => es.close()

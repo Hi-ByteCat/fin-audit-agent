@@ -26,7 +26,7 @@ const counts = computed(() => ({
 }))
 const consequence = (i: CheckItem) => (i.action === 'reject' ? '不符合时应驳回' : '不符合时应退回补充材料')
 const srcLabel = (i: CheckItem) =>
-  i.source === 'rule' ? '系统按制度核对' : i.source === 'rule+tool' ? 'AI 用查验平台核实后重新核对' : i.source === 'llm' ? 'AI 根据附件内容发现' : i.source
+  i.source === 'rule' ? '系统按制度核对' : i.source === 'rule+tool' ? 'AI 用查验平台核实后重新核对' : i.source === 'llm' ? 'AI 根据附件内容发现' : i.source === 'experience' ? '按复核经验核对' : i.source
 </script>
 
 <template>

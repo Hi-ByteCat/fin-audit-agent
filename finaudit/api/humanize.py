@@ -136,6 +136,56 @@ def _rules_summary(e: dict) -> str:
     return f"共核对 {e.get('total', 0)} 项，" + ("、".join(bad) if bad else "全部符合")
 
 
+ATTR_ZH = {"misread": "附件识别错误", "written_rule": "成文制度已有规定", "missing_experience": "制度里没有写的规矩",
+           "experience_wrong": "经验判断有误", "other": "其他原因"}
+
+
+def problem_zh(p: str) -> str:
+    """候选经验没通过检验的原因 → 白话（去掉表达式和字段名，细节在技术详情里）。"""
+    p = p or ""
+    if "原本判对" in p:
+        return p.split("，例如")[0].replace("在已审单据上回放，", "在已审单据上重跑，") + "，不能生效"
+    if "没有修正触发它" in p:
+        return "加入后这张单据的结论仍然不对"
+    if "action" in p:
+        return "提炼出的处理方式和审核员的结论不一致"
+    if "check" in p or "表达式" in p:
+        return "写出的检查和这张单据的情况对不上"
+    if "净提升" in p:
+        return "加入后没有带来净提升"
+    return text(p)
+
+
+def narrate_evolve(e: dict) -> dict:
+    k = e.get("kind")
+    rep = e.get("replay") or {}
+    if k == "consistent":
+        return {"kind": "info", "title": "复核结论与 AI 一致",
+                "text": ("触发的经验各记一次“帮对”，" if e.get("fired") else "") + "这张单据加入回放样本"}
+    if k == "attributed":
+        cat = e.get("category")
+        return {"kind": "info", "title": f"分析原因：{ATTR_ZH.get(cat, cat)}",
+                "text": text(e.get("explanation", "")) + ("" if cat in ("missing_experience", "experience_wrong")
+                                                         else "。这类问题不需要新增经验")}
+    if k == "candidate":
+        head = f"修订经验 {e['revise']}" if e.get("revise") else "提炼候选经验"
+        return {"kind": "tool", "title": f"{head}（第 {e.get('attempt', 1)} 次）",
+                "text": f"「{e.get('title') or ''}」：{e.get('condition') or ''}"}
+    if k == "checked":
+        if e.get("ok"):
+            return {"kind": "fix", "title": "回放验证通过",
+                    "text": f"在 {rep.get('cases', 0)} 张已审单据上重跑：修正 {rep.get('fixed', 0)} 张，变错 {rep.get('broken', 0)} 张"}
+        return {"kind": "blocked", "title": "没有通过检验，退回重新提炼", "text": problem_zh(e.get("problem", ""))}
+    if k == "admitted":
+        return {"kind": "decision", "title": f"经验生效：{e.get('code')}「{e.get('title')}」", "text": e.get("note", "")}
+    if k == "rejected":
+        return {"kind": "warn", "title": "候选经验没有生效", "text": problem_zh(e.get("problem", ""))}
+    if k == "retired":
+        return {"kind": "warn", "title": f"{e.get('code')}「{e.get('title')}」自动下线",
+                "text": f"帮倒忙 {e.get('hurt')} 次（共触发 {e.get('applied')} 次）"}
+    return {"kind": "info", "title": str(k), "text": ""}
+
+
 def narrate(e: dict, claim_no_of=None) -> dict:
     """审核过程中的一个事件 → 一句白话。返回 {kind, title, text}，kind 用于配色。"""
     t, name = e.get("type"), e.get("name")
@@ -187,6 +237,10 @@ def narrate(e: dict, claim_no_of=None) -> dict:
         return {"kind": "tool", "title": TOOL_ZH.get(name, name), "text": ""}
     if t == "text":
         return {"kind": "say", "title": "AI 的想法", "text": T(e.get("content", ""))}
+    if t == "evolve":
+        return narrate_evolve(e)
+    if t == "evolve_done":
+        return {"kind": "done", "title": "学习完成", "text": text(e.get("outcome", ""))}
     if t == "done":
         return {"kind": "done", "title": f"审核完成，用时 {e.get('seconds', 0):.1f} 秒", "text": ""}
     if t == "error":

@@ -4,7 +4,7 @@ import { computed } from 'vue'
 import type { TraceEvent } from '../api'
 import { tech } from '../utils'
 
-const props = defineProps<{ events: TraceEvent[]; running?: boolean }>()
+const props = defineProps<{ events: TraceEvent[]; running?: boolean; runningText?: string }>()
 
 interface Row { kind: string; title: string; text: string; raw: TraceEvent[] }
 
@@ -39,6 +39,7 @@ const fmt = (x: unknown) => JSON.stringify(x, null, 1)
     <el-timeline-item v-for="(r, i) in rows" :key="i" :color="COLOR[r.kind]" :hollow="r.kind === 'stage' || r.kind === 'info'">
       <div class="title" :class="`k-${r.kind}`">{{ r.title }}</div>
       <div v-if="r.text" class="text" :class="`k-${r.kind}`">{{ r.text }}</div>
+      <pre v-if="tech && r.raw[0].type === 'evolve' && (r.raw[0] as any).check" class="mono">{{ (r.raw[0] as any).check }}</pre>
       <el-collapse v-if="tech && r.raw.some((x) => x.type === 'tool')" class="io">
         <el-collapse-item :title="`技术详情：${r.raw.map((x) => x.name).join('、')}`">
           <template v-for="(x, k) in r.raw" :key="k">
@@ -51,7 +52,7 @@ const fmt = (x: unknown) => JSON.stringify(x, null, 1)
       </el-collapse>
     </el-timeline-item>
     <el-timeline-item v-if="running" color="#409eff">
-      <span class="muted">AI 正在审核…</span>
+      <span class="muted">{{ runningText || 'AI 正在审核…' }}</span>
     </el-timeline-item>
   </el-timeline>
 </template>

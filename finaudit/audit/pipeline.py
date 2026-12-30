@@ -61,8 +61,10 @@ def stage(trace: list, name: str, label: str, **extra):
 
 
 def review_claim(session: Session, claim_no: str, parser: Parser, data_root: Path, mode: str = "rules",
-                 agents=None, trace: list | None = None) -> tuple[dict, ClaimContext]:
-    """只读：完成审核，给出结论，不改写单据状态。trace 可传入带回调的列表，以便实时获取进度。"""
+                 agents=None, trace: list | None = None, experiences: list | None = None,
+                 memory=None) -> tuple[dict, ClaimContext]:
+    """只读：完成审核，给出结论，不改写单据状态。trace 可传入带回调的列表，以便实时获取进度。
+    experiences：经验库中生效的经验（E2），作为核验项加进底稿；memory：相似案例库（E1 对照组），只在 agent 模式使用。"""
     t0 = time.time()
     trace = [] if trace is None else trace
     stage(trace, "parse", "材料解析")
@@ -77,6 +79,9 @@ def review_claim(session: Session, claim_no: str, parser: Parser, data_root: Pat
         stage(trace, "parse_done", "材料解析完成", attachments=len(ctx.docs), notes=list(ws.notes))
         stage(trace, "rules", "规则核验")
         RuleEngine(session).run(ctx, ws)
+        if experiences:
+            from finaudit.evolve.library import apply
+            apply(ctx, ws, experiences)
         stage(trace, "rules_done", "规则核验完成", total=len(ws.items), failed=len(ws.failed()),
               uncertain=len(ws.uncertain()))
         if mode == "rules":
@@ -84,7 +89,7 @@ def review_claim(session: Session, claim_no: str, parser: Parser, data_root: Pat
             evidence = [e for i in ws.items for e in i.evidence if i.status != "pass"][:20] or \
                 [{"att_no": d.att_no} for d in ctx.docs]
         else:
-            decision, reason, evidence = agents.review(session, ctx, ws, usage, trace)
+            decision, reason, evidence = agents.review(session, ctx, ws, usage, trace, memory=memory)
     stage(trace, "decided", "得出结论", decision=decision)
     return {"claim_no": claim_no, "decision": decision, "reason": reason, "evidence": evidence,
             "worksheet": ws.to_dict(),

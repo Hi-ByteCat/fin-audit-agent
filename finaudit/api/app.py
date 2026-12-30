@@ -4,6 +4,7 @@
 - 审核在后台线程中执行，过程经 SSE 实时推送；审核动作和人工结论经状态机串行写入。
 - 预置单据的附件用缓存的视觉模型识别结果；上传的票据现场识别（见 intake.py）。
 - 页面上显示的文字经 humanize.py 翻成财务说法；原始结果仍随接口返回，供“技术详情”查看。
+- 审核时把经验库中生效的经验当作核验项；人工复核后在后台学习（见 evolution.py），过程同样经 SSE 推送。
 """
 from __future__ import annotations
 
@@ -36,7 +37,10 @@ from finaudit.audit.pipeline import TO_STATUS, apply_decision, review_claim
 from finaudit.llm import load_env
 from finaudit.workflow import Actor, Status, WorkflowError, transition
 
+from finaudit.evolve import library as L
+
 from . import humanize as H
+from .evolution import Evolution
 from .intake import Intake, quick_checks, suggest_line, vlm_online
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -114,6 +118,9 @@ def cached_parser(att_no: str, path: Path) -> Doc:
         raise RuntimeError(f"附件 {att_no} 还没有识别结果")
     d = parse_doc(att_no, str(path))
     return Doc(d.att_no, d.kind, {k: Field(f.value, f.bbox, f.conf) for k, f in d.fields.items()})  # 副本：审核可能更正字段
+
+
+EVO = Evolution(store, cached_parser, DATA)
 
 
 @lru_cache(maxsize=4096)
@@ -201,7 +208,8 @@ def run_job(job: Job):
             agents = get_agents() if job.mode == "agent" else None
             trace = EventList(job)
             with store.session() as s:
-                r, ctx = review_claim(s, job.claim_no, cached_parser, DATA, job.mode, agents, trace=trace)
+                r, ctx = review_claim(s, job.claim_no, cached_parser, DATA, job.mode, agents, trace=trace,
+                                      experiences=L.load(s))
             with store.lock, store.session() as s:
                 apply_decision(s, ctx, r["decision"], r["reason"], r["evidence"], actor=f"finaudit-{job.mode}")
                 rec = db.ReviewRecord(claim_id=ctx.claim.id, mode=job.mode, decision=r["decision"], reason=r["reason"],
@@ -217,13 +225,34 @@ def run_job(job: Job):
 
 
 def running_jobs() -> dict[str, str]:
-    return {j.claim_no: j.id for j in JOBS.values() if not j.done}
+    return {j.claim_no: j.id for j in JOBS.values() if not j.done and j.mode != "evolve"}
+
+
+def get_llm():
+    if _agents is not None:
+        return _agents.llm
+    from finaudit.llm import LLM
+    return LLM()
+
+
+def run_evolve(job: Job, result: dict, final: str, comment: str):
+    """人工复核之后：监控经验效果；结论被改时归因、提炼、回放验证。"""
+    try:
+        ev = EVO.learn(get_llm(), job.claim_no, result, final, comment,
+                       on=lambda kind, **kw: job.emit({"type": "evolve", "kind": kind, **kw}))
+        job.finish({"type": "evolve_done", "outcome": ev.outcome, "attribution": ev.attribution,
+                    "consistent": ev.system_decision == ev.final_decision})
+    except Exception as e:
+        job.finish({"type": "error", "message": f"学习失败：{type(e).__name__}: {e}"})
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    if llm_configured() and not os.getenv("FINAUDIT_NO_WARMUP"):  # 后台预加载检索模型（CPU 上约半分钟），第一次审核不用等
-        threading.Thread(target=get_agents, daemon=True).start()
+    EVO.ensure()
+    if not os.getenv("FINAUDIT_NO_WARMUP"):
+        if llm_configured():  # 后台预加载检索模型（CPU 上约半分钟），第一次审核不用等
+            threading.Thread(target=get_agents, daemon=True).start()
+        threading.Thread(target=EVO.warm, daemon=True).start()
     yield
 
 
@@ -312,7 +341,36 @@ def metrics():
                           "all": {k: v for k, v in m["all"].items() if k != "confusion"},
                           "llm_calls_per_claim": m["llm_calls_per_claim"], "tokens_per_claim": m["tokens_per_claim"],
                           "seconds_per_claim": m["seconds_per_claim"], "injection": m.get("injection")})
-    return {"evals": evals}
+    return {"evals": evals, "evolution": evolution_runs()}
+
+
+EVOLVE_RUNS = [  # (评测输出名, 页面上的名字, 说明)
+    ("evolve-e2-rules-gt", "受控进化", "审核员的结论都正确"),
+    ("evolve-e1-agent-gt", "直接记忆（对照）", "纠正原样存进案例库，审核时检索相似案例给 AI 参考"),
+    ("evolve-e2-noise10", "受控进化，审核员 10% 判错", "应通过的单据有 10% 被审核员按个人要求退回"),
+    ("evolve-e2-noise10-nogate", "去掉回放验证", "同样 10% 判错；候选经验只要对触发它的单据成立就生效"),
+    ("evolve-e2-noise10-nogate-noretire", "去掉回放验证和自动下线", "同样 10% 判错；错的经验一直留着"),
+]
+
+
+def evolution_runs() -> list[dict]:
+    """自进化评测（evaluation.evolve）的学习曲线。不进化（E0）就是第 0 个检查点的水平。"""
+    out = []
+    for tag, label, desc in EVOLVE_RUNS:
+        p = DATA / "eval" / "runs" / f"{tag}.json"
+        if not p.exists():
+            continue
+        m = json.loads(p.read_text(encoding="utf-8"))
+        keys = ("accuracy", "false_approve_rate", "false_reject_rate", "hidden_caught")
+        points = [{"x": c["processed"], "active": c.get("active"),
+                   **{sp: {k: c[sp][k] for k in keys} | {"hidden_by_rule": c[sp].get("hidden_by_rule")}
+                      for sp in ("test", "hidden_test") if sp in c}} for c in m["curve"]]
+        st = Counter(e["status"] for e in m.get("experiences", []))
+        out.append({"tag": tag, "label": label, "desc": desc, "mode": m["eval_mode"], "points": points,
+                    "stream": m["stream"], "stream_errors": m["stream_errors"], "noisy": m.get("stream_noisy"),
+                    "experiences": dict(st), "llm_calls": m.get("evolve_calls"),
+                    "tokens": (m.get("evolve_tokens") or 0) + (m.get("stream_tokens") or 0)})
+    return out
 
 
 # ───────────────────────── 单据 ─────────────────────────
@@ -495,7 +553,15 @@ def human_review(claim_no: str, body: HumanIn):
                              agent_decision=last.decision if last else None, human_decision=body.decision,
                              comment=body.comment, reviewer=body.reviewer, changed_status=changed))
         s.commit()
-        return {"ok": True, "changed_status": changed, "status": s.get(db.Claim, c.id).status}
+        status = s.get(db.Claim, c.id).status
+        result = {"decision": last.decision, "reason": last.reason, "worksheet": last.worksheet} if last else None
+    job_id = None
+    if result is not None and (llm_configured() or result["decision"] == body.decision):
+        job = Job(claim_no, "evolve")
+        JOBS[job.id] = job
+        threading.Thread(target=run_evolve, args=(job, result, body.decision, body.comment), daemon=True).start()
+        job_id = job.id
+    return {"ok": True, "changed_status": changed, "status": status, "learn_job": job_id}
 
 
 @app.post("/api/claims/{claim_no}/reset")
@@ -521,8 +587,64 @@ def reset_all():
     """演示用：丢弃演示库，从原始数据重新复制（新建的报销单也会清除）。"""
     if running_jobs():
         raise HTTPException(409, "有审核任务正在进行")
+    EVO.forget()
     store.reset()
     parse_doc.cache_clear()
+    EVO.ensure()
+    return {"ok": True}
+
+
+# ───────────────────────── 经验库 ─────────────────────────
+def claim_titles(s: Session, nos: set) -> dict:
+    if not nos:
+        return {}
+    return dict(s.execute(select(db.Claim.claim_no, db.Claim.title).where(db.Claim.claim_no.in_(nos))).all())
+
+
+@app.get("/api/evolution")
+def evolution():
+    out = EVO.overview(claim_titles)
+    for e in out["experiences"]:
+        e["action_zh"] = H.DECISION_ZH.get(e["action"], e["action"])
+        e["subtypes_zh"] = [SUBTYPE_ZH.get(x, x) for x in e["subtypes"]]
+    for e in out["events"]:
+        e["system_zh"], e["final_zh"] = H.DECISION_ZH.get(e["system"]), H.DECISION_ZH.get(e["final"])
+    out["learning"] = [j.id for j in JOBS.values() if j.mode == "evolve" and not j.done]
+    return out
+
+
+class ExpStatusIn(BaseModel):
+    status: str = PField(..., pattern="^(active|retired)$")
+
+
+@app.post("/api/evolution/experiences/{code}/status")
+def experience_status(code: str, body: ExpStatusIn):
+    try:
+        EVO.set_status(code, body.status)
+    except KeyError:
+        raise HTTPException(404, "没有这条经验")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/evolution/rollback/{version}")
+def evolution_rollback(version: int):
+    try:
+        EVO.rollback(version)
+    except KeyError:
+        raise HTTPException(404, "没有这个版本")
+    return {"ok": True}
+
+
+@app.post("/api/evolution/preset/{kind}")
+def evolution_preset(kind: str):
+    if kind not in ("learned", "empty"):
+        raise HTTPException(404, "没有这种预置")
+    try:
+        EVO.preset(kind)
+    except FileNotFoundError as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 

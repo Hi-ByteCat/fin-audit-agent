@@ -25,6 +25,15 @@ def labels():
     return {l["claim_no"]: l for l in map(json.loads, open(DATA / "dataset" / "labels.jsonl", encoding="utf-8"))}
 
 
+def read_job(client, job_id):
+    events = []
+    with client.stream("GET", f"/api/jobs/{job_id}/events") as resp:
+        for line in resp.iter_lines():
+            if line.startswith("data: "):
+                events.append(json.loads(line[6:]))
+    return events
+
+
 def run_review(client, claim_no, mode="rules"):
     r = client.post(f"/api/claims/{claim_no}/review", json={"mode": mode})
     assert r.status_code == 200, r.text
@@ -68,7 +77,10 @@ def test_review_flow_and_feedback(client):
     # 已有结论：不能再次审核；人工意见只记录，不改变状态
     assert client.post(f"/api/claims/{no}/review", json={"mode": "rules"}).status_code == 409
     r = client.post(f"/api/claims/{no}/human", json={"decision": "reject", "comment": "确认驳回", "reviewer": "张审核"})
-    assert r.json() == {"ok": True, "changed_status": False, "status": "rejected"}
+    j = r.json()
+    assert (j["ok"], j["changed_status"], j["status"]) == (True, False, "rejected")
+    ev = read_job(client, j["learn_job"])  # 复核结论与 AI 一致：只加入回放样本，不调用大模型
+    assert ev[-1]["type"] == "evolve_done" and ev[-1]["consistent"] and ev[0]["zh"]["title"] == "复核结论与 AI 一致"
     # 演示重置后可以重新审核
     assert client.post(f"/api/claims/{no}/reset").json()["status"] == "submitted"
     assert run_review(client, no)[-1]["decision"] == "reject"
@@ -84,6 +96,8 @@ def test_escalated_claim_needs_human(client):
     assert bad.status_code == 422  # 意见太短
     r = client.post(f"/api/claims/{no}/human", json={"decision": "approve", "comment": "票号为漏读，查验一致，同意"})
     assert r.json()["changed_status"] is True and r.json()["status"] == "approved"
+    ev = read_job(client, r.json()["learn_job"])  # 转人工后确认无误：归因为识别不确定，不提炼经验
+    assert ev[-1]["type"] == "evolve_done" and ev[-1]["attribution"] == "misread"
     d = client.get(f"/api/claims/{no}").json()
     assert d["human_reviews"][0]["agent_decision"] == "escalate"
     assert d["audit_logs"][-1]["actor_type"] == "human"
@@ -121,3 +135,21 @@ def test_quick_checks():
         d.fields["invoice_no"] = Field(no[:-1] + ("0" if no[-1] != "0" else "1"), None, "high")  # 读错最后一位
         r = {c["title"]: c for c in quick_checks(s, d, issued)}
         assert r["发票查验"]["status"] == "uncertain" and r["发票查验"]["suggest"] == no
+
+
+def test_evolution_library(client):
+    lib = client.get("/api/evolution").json()
+    assert lib["version"] >= 1 and lib["cases"] >= 448
+    if lib["experiences"]:  # 载入了离线学到的经验库
+        e = lib["experiences"][0]
+        assert e["status"] == "active" and e["action_zh"] and e["source_cases"][0]["title"]
+        code = e["code"]
+        assert client.post(f"/api/evolution/experiences/{code}/status", json={"status": "retired"}).json()["ok"]
+        after = client.get("/api/evolution").json()
+        assert next(x for x in after["experiences"] if x["code"] == code)["status"] == "retired"
+        assert client.post(f"/api/evolution/rollback/{lib['version']}").json()["ok"]
+        back = client.get("/api/evolution").json()
+        assert next(x for x in back["experiences"] if x["code"] == code)["status"] == "active"
+    assert client.post("/api/evolution/preset/empty").json()["ok"]
+    empty = client.get("/api/evolution").json()
+    assert empty["experiences"] == [] and empty["cases"] == 448

@@ -16,6 +16,7 @@ const nav = [
   { to: '/claims', label: '报销单', match: (p: string, q: Record<string, unknown>) => p.startsWith('/claims') && q.status !== 'pending_human' },
   { to: '/claims?status=pending_human', label: '人工复核', match: (_p: string, q: Record<string, unknown>) => q.status === 'pending_human' },
   { to: '/quick', label: '票据快检', match: (p: string) => p === '/quick' },
+  { to: '/experiences', label: '经验库', match: (p: string) => p === '/experiences' },
   { to: '/metrics', label: '系统效果', match: (p: string) => p === '/metrics' },
 ]
 </script>
