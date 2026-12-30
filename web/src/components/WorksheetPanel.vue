@@ -1,10 +1,10 @@
 <script setup lang="ts">
-// 审核工作底稿：未通过 / 无法确认的核验项在前，点证据定位到附件上的字段。
+// 审核要点：不符合 / 待确认的项在前，点“看原票”定位到附件上的字段。
 import { computed, ref } from 'vue'
 import type { CheckItem, Evidence, Worksheet } from '../api'
-import { CHECK_LABEL, CONF_LABEL } from '../utils'
+import { CHECK_TYPE, tech } from '../utils'
 
-const props = defineProps<{ ws: Worksheet; fieldLabel?: (attNo: string, field: string) => string }>()
+const props = defineProps<{ ws: Worksheet }>()
 const emit = defineEmits<{ (e: 'locate', ev: Evidence): void }>()
 const showPass = ref(false)
 
@@ -16,72 +16,73 @@ const open = computed(() => items.value.filter((i) => i.status !== 'pass' || i.h
 const passed = computed(() => items.value.filter((i) => i.status === 'pass' && !i.highlight))
 const passedGroups = computed(() => {
   const m = new Map<string, number>()
-  for (const i of passed.value) m.set(i.title, (m.get(i.title) || 0) + 1)
-  return [...m].map(([t, n]) => (n > 1 ? `${t} ×${n}` : t))
+  for (const i of passed.value) m.set(i.title_zh, (m.get(i.title_zh) || 0) + 1)
+  return [...m].map(([t, n]) => (n > 1 ? `${t}（${n} 张）` : t))
 })
 const counts = computed(() => ({
   fail: props.ws.items.filter((i) => i.status === 'fail').length,
   uncertain: props.ws.items.filter((i) => i.status === 'uncertain').length,
   pass: props.ws.items.filter((i) => i.status === 'pass').length,
 }))
-const actionLabel = (a: string) => (a === 'reject' ? '不通过则驳回' : '不通过则退回补材料')
+const consequence = (i: CheckItem) => (i.action === 'reject' ? '不符合时应驳回' : '不符合时应退回补充材料')
 const srcLabel = (i: CheckItem) =>
-  i.source === 'rule' ? '规则' : i.source === 'rule+tool' ? '规则 + 工具核实' : i.source === 'llm' ? '大模型' : i.source
-const tagType = (s: string) => (s === 'fail' ? 'danger' : s === 'uncertain' ? 'warning' : 'success')
+  i.source === 'rule' ? '系统按制度核对' : i.source === 'rule+tool' ? 'AI 用查验平台核实后重新核对' : i.source === 'llm' ? 'AI 根据附件内容发现' : i.source
 </script>
 
 <template>
   <div>
     <div class="row summary">
-      <el-tag type="danger" effect="plain">不通过 {{ counts.fail }}</el-tag>
-      <el-tag type="warning" effect="plain">无法确认 {{ counts.uncertain }}</el-tag>
-      <el-tag type="success" effect="plain">通过 {{ counts.pass }}</el-tag>
+      <span class="sum fail">不符合 <b>{{ counts.fail }}</b></span>
+      <span class="sum unc">待确认 <b>{{ counts.uncertain }}</b></span>
+      <span class="sum ok">符合 <b>{{ counts.pass }}</b></span>
       <span class="spacer" />
-      <el-switch v-model="showPass" size="small" active-text="显示全部通过项" />
+      <el-switch v-model="showPass" size="small" active-text="展开符合的项" />
     </div>
-    <div v-if="ws.notes.length" class="notes">
-      <div v-for="n in ws.notes" :key="n" class="muted">· {{ n }}</div>
+    <div v-if="ws.notes_zh?.length" class="notes">
+      <div v-for="n in ws.notes_zh" :key="n">{{ n }}</div>
     </div>
-    <div v-for="i in showPass ? items : open" :key="i.code" class="item" :class="`s-${i.status}`">
+    <div v-for="i in showPass ? items : open" :key="i.code + i.detail" class="item" :class="`s-${i.status}`">
       <div class="row head">
-        <el-tag :type="tagType(i.status)" size="small">{{ CHECK_LABEL[i.status] }}</el-tag>
-        <b>{{ i.title }}</b>
-        <el-tag v-if="i.highlight && i.status === 'pass'" size="small" type="primary" effect="plain">重点核验</el-tag>
+        <el-tag :type="CHECK_TYPE[i.status]" size="small" effect="dark">{{ i.status_zh }}</el-tag>
+        <b>{{ i.title_zh }}</b>
+        <el-tag v-if="i.highlight && i.status === 'pass'" size="small" type="primary" effect="plain">已核实</el-tag>
         <span class="spacer" />
-        <el-tooltip :content="ws.policies[i.ref] || '（未检索该条款）'" placement="left" :disabled="!ws.policies[i.ref]">
-          <el-tag size="small" effect="plain" class="clickable">{{ i.ref }}</el-tag>
+        <el-tooltip :content="ws.policies[i.ref] || '制度条款 ' + i.ref" placement="left" :show-after="200">
+          <span class="ref">依据 {{ i.ref }}</span>
         </el-tooltip>
       </div>
-      <div class="detail">{{ i.detail }}</div>
+      <div class="detail">{{ i.detail_zh }}</div>
       <div class="row foot">
-        <span class="muted mono">{{ i.code }}</span>
-        <span class="muted">· {{ srcLabel(i) }}</span>
-        <span v-if="i.status !== 'pass'" class="muted">· {{ actionLabel(i.action) }}</span>
+        <span class="muted">{{ srcLabel(i) }}<template v-if="i.status !== 'pass'"> · {{ consequence(i) }}</template></span>
+        <span v-if="tech" class="mono muted">{{ i.code }}</span>
         <span class="spacer" />
-        <template v-for="(e, k) in i.evidence.slice(0, 6)" :key="k">
-          <el-tag size="small" class="clickable ev" :type="e.conf === 'low' || e.conf === 'missing' ? 'warning' : 'info'"
-                  @click="emit('locate', e)">
-            {{ e.att_no }}<template v-if="e.field"> · {{ fieldLabel ? fieldLabel(e.att_no, e.field) : e.field }}</template><template v-if="e.value"> = {{ e.value }}</template>
-            <template v-if="e.conf && e.conf !== 'high'">（{{ CONF_LABEL[e.conf] || e.conf }}）</template>
-          </el-tag>
+        <template v-for="(e, k) in i.evidence.filter((x) => x.field).slice(0, 4)" :key="k">
+          <el-button size="small" text type="primary" @click="emit('locate', e)">
+            看原票：{{ e.field_label }}<template v-if="tech && e.conf_zh">（{{ e.conf_zh }}）</template>
+          </el-button>
         </template>
       </div>
     </div>
     <div v-if="!showPass && passed.length" class="muted passed">
-      其余 {{ passed.length }} 项通过：{{ passedGroups.join('、') }}
+      另有 {{ passed.length }} 项符合：{{ passedGroups.join('、') }}
     </div>
   </div>
 </template>
 
 <style scoped>
-.summary { margin-bottom: 10px; }
-.notes { background: #fdf6ec; border-radius: 6px; padding: 8px 12px; margin-bottom: 10px; font-size: 13px; }
+.summary { margin-bottom: 10px; gap: 16px; }
+.sum { font-size: 13px; color: var(--fa-text-2); }
+.sum b { font-size: 16px; margin-left: 2px; }
+.sum.fail b { color: #f56c6c; }
+.sum.unc b { color: #e6a23c; }
+.sum.ok b { color: #67c23a; }
+.notes { background: #f4f8fd; border-radius: 6px; padding: 8px 12px; margin-bottom: 10px; font-size: 13px; line-height: 1.7; color: var(--fa-text-2); }
 .item { border: 1px solid var(--fa-border); border-left: 4px solid #67c23a; border-radius: 6px; padding: 10px 12px; margin-bottom: 8px; }
-.item.s-fail { border-left-color: #f56c6c; background: #fef0f0; }
-.item.s-uncertain { border-left-color: #e6a23c; background: #fdf6ec; }
+.item.s-fail { border-left-color: #f56c6c; background: #fef6f6; }
+.item.s-uncertain { border-left-color: #e6a23c; background: #fdf9f2; }
 .head { gap: 8px; }
-.detail { margin: 6px 0; color: var(--fa-text-2); line-height: 1.6; }
+.ref { font-size: 12px; color: var(--fa-text-3); border-bottom: 1px dashed #c0c4cc; cursor: help; }
+.detail { margin: 6px 0 2px; color: var(--fa-text-2); line-height: 1.7; }
 .foot { gap: 6px; font-size: 12px; }
-.ev { max-width: 100%; white-space: normal; height: auto; line-height: 1.5; padding: 2px 8px; }
-.passed { font-size: 13px; line-height: 1.7; margin-top: 4px; }
+.passed { font-size: 13px; line-height: 1.8; margin-top: 4px; }
 </style>

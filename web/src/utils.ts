@@ -1,3 +1,9 @@
+import { ref, watch } from 'vue'
+
+/** 是否显示技术细节（核验项编号、工具调用原文、识别可靠度等），记在浏览器里 */
+export const tech = ref(localStorage.getItem('fa-tech') === '1')
+watch(tech, (v) => localStorage.setItem('fa-tech', v ? '1' : '0'))
+
 export const STATUS_TYPE: Record<string, 'success' | 'danger' | 'warning' | 'info' | 'primary'> = {
   submitted: 'info',
   in_review: 'primary',
@@ -22,18 +28,8 @@ export const DECISION_TYPE: Record<string, 'success' | 'danger' | 'warning' | 'i
   escalate: 'info',
 }
 
-export const CHECK_LABEL: Record<string, string> = { pass: '通过', fail: '不通过', uncertain: '无法确认' }
-
-export const CONF_LABEL: Record<string, string> = {
-  high: '高可信',
-  medium: '中可信',
-  low: '低可信',
-  unverified: '未核对',
-  corrected: '已核实更正',
-  missing: '未读出',
-}
-
-export const MODE_LABEL: Record<string, string> = { agent: 'Agent', rules: '仅规则', llm_only: '仅大模型' }
+export const CHECK_TYPE: Record<string, 'success' | 'danger' | 'warning'> = { pass: 'success', fail: 'danger', uncertain: 'warning' }
+export const CHECK_LABEL: Record<string, string> = { pass: '符合', fail: '不符合', uncertain: '待确认' }
 
 export const SUBTYPES = [
   { value: 'travel', label: '差旅费' },
@@ -53,9 +49,23 @@ export const STATUSES = [
   { value: 'pending_human', label: '待人工复核' },
 ]
 
+export const CATEGORIES: Record<string, string[]> = {
+  travel: ['交通费', '住宿费', '市内交通费', '伙食补助'],
+  office: ['办公费'],
+  entertain: ['业务招待费'],
+  meeting: ['会议费'],
+  telecom: ['通讯费'],
+  taxi: ['交通费'],
+}
+
 export const money = (v: number | null | undefined) =>
   v === null || v === undefined ? '' : `¥${v.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 export const pct = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${(v * 100).toFixed(1)}%`)
 
-export const shortTime = (s: string) => s.replace('T', ' ').slice(0, 19)
+export const shortTime = (s: string) => s.replace('T', ' ').slice(0, 16)
+
+export const today = () => {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}

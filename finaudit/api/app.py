@@ -1,11 +1,14 @@
 """审单工作台后端。
 
 - 使用独立的演示库 data/app.db（首次启动时从 data/finaudit.db 复制），演示操作不影响评测数据，可随时重置。
-- 审核在后台线程中执行，过程（阶段、工具调用）经 SSE 实时推送；审核动作经状态机串行写入。
-- 只能审核附件已有解析结果的单据（视觉模型的输出已缓存）；视觉模型服务未启动时不现场解析。
+- 审核在后台线程中执行，过程经 SSE 实时推送；审核动作和人工结论经状态机串行写入。
+- 预置单据的附件用缓存的视觉模型识别结果；上传的票据现场识别（见 intake.py）。
+- 页面上显示的文字经 humanize.py 翻成财务说法；原始结果仍随接口返回，供“技术详情”查看。
 """
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -13,11 +16,12 @@ import threading
 import time
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -27,12 +31,13 @@ from sqlalchemy.orm import Session
 
 from finaudit import db
 from finaudit.audit.agents import KIND_ZH, SUBTYPE_ZH
-from finaudit.audit.materials import Doc, Field, d2_parser
+from finaudit.audit.materials import INVOICE_KINDS, Doc, Field, d2_parser
 from finaudit.audit.pipeline import TO_STATUS, apply_decision, review_claim
-from finaudit.audit.worksheet import ACTION_ZH, APPROVE, MATERIALS, REJECT
-from finaudit.docai.schemas import SCHEMAS
 from finaudit.llm import load_env
 from finaudit.workflow import Actor, Status, WorkflowError, transition
+
+from . import humanize as H
+from .intake import Intake, quick_checks, suggest_line, vlm_online
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DATA = ROOT / "data"
@@ -41,9 +46,10 @@ APP_DB = Path(os.getenv("FINAUDIT_APP_DB", DATA / "app.db"))  # 测试时指向�
 WEB_DIST = ROOT / "web" / "dist"
 STATUS_ZH = {"draft": "草稿", "submitted": "待审核", "in_review": "审核中", "approved": "已通过", "rejected": "已驳回",
              "pending_materials": "待补材料", "pending_human": "待人工复核", "paid": "已付款"}
-DECISION_ZH = {**ACTION_ZH}
+MODE_ZH = {"agent": "AI 审核", "rules": "规则快审", "llm_only": "仅大模型"}
+SUBJECT = {"travel": "差旅费", "office": "办公费", "entertain": "业务招待费", "meeting": "会议费", "telecom": "通讯费",
+           "taxi": "交通费"}
 MAX_CONCURRENT = 2
-
 
 
 # ───────────────────────── 存储 ─────────────────────────
@@ -72,6 +78,14 @@ class Store:
 
 
 store = Store()
+intake = Intake(DATA)
+POOL = ThreadPoolExecutor(max_workers=4)  # 上传票据并行识别
+
+
+def claim_no_of(claim_id: int) -> str | None:
+    with store.session() as s:
+        c = s.get(db.Claim, claim_id)
+        return c.claim_no if c else None
 
 
 # ───────────────────────── 附件解析结果 ─────────────────────────
@@ -83,17 +97,21 @@ def extractor():
 
 
 def parsed(att_no: str) -> bool:
+    if att_no.startswith("UP"):
+        return intake.parsed(att_no)
     return (DATA / "cache" / "d1" / f"{att_no}.json").exists() and (DATA / "cache" / "ocr" / f"{att_no}.json").exists()
 
 
 @lru_cache(maxsize=4096)
 def parse_doc(att_no: str, path: str) -> Doc:
+    if att_no.startswith("UP"):
+        return intake.doc(att_no)
     return d2_parser(extractor())(att_no, Path(path))
 
 
 def cached_parser(att_no: str, path: Path) -> Doc:
     if not parsed(att_no):
-        raise RuntimeError(f"附件 {att_no} 还没有解析结果（需要启动视觉模型服务）")
+        raise RuntimeError(f"附件 {att_no} 还没有识别结果")
     d = parse_doc(att_no, str(path))
     return Doc(d.att_no, d.kind, {k: Field(f.value, f.bbox, f.conf) for k, f in d.fields.items()})  # 副本：审核可能更正字段
 
@@ -104,15 +122,16 @@ def image_size(path: str) -> tuple[int, int]:
         return im.size
 
 
-def field_label(kind: str, name: str) -> str:
-    s = SCHEMAS.get(kind, {})
-    parts = name.split(".")
-    if len(parts) == 3:
-        sub = s.get("lists", {}).get(parts[0], {})
-        desc = sub.get(parts[2], (None, parts[2]))[1]
-        return f"第 {int(parts[1]) + 1} 行 · {desc.split('（')[0]}"
-    desc = s.get("fields", {}).get(name, (None, name))[1]
-    return desc.split("（")[0].split("，")[0]
+def doc_fields(d: Doc) -> list[dict]:
+    return [{"name": k, "label": H.field_label(k, d.kind), "value": f.value, "bbox": f.bbox, "conf": f.conf,
+             "conf_zh": H.CONF_ZH.get(f.conf, f.conf)} for k, f in d.fields.items() if f.value not in (None, "")]
+
+
+def upload_view(r: dict) -> dict:
+    d = intake.doc(r["att_no"])
+    return {"att_no": r["att_no"], "url": f"/api/uploads/{r['att_no']}/image", "width": r["width"], "height": r["height"],
+            "parsed": True, "kind": d.kind, "kind_label": KIND_ZH.get(d.kind, d.kind), "fields": doc_fields(d),
+            "method": r["method"], "seconds": r["seconds"]}
 
 
 # ───────────────────────── 审核任务 ─────────────────────────
@@ -138,13 +157,17 @@ class Job:
         self.created = time.time()
 
     def emit(self, ev: dict):
+        ev = jsonable(ev)
+        ev["zh"] = H.narrate(ev, claim_no_of)
         with self.cond:
-            self.events.append(jsonable(ev))
+            self.events.append(ev)
             self.cond.notify_all()
 
     def finish(self, ev: dict):
+        ev = jsonable(ev)
+        ev["zh"] = H.narrate(ev, claim_no_of)
         with self.cond:
-            self.events.append(jsonable(ev))
+            self.events.append(ev)
             self.done = True
             self.cond.notify_all()
 
@@ -193,6 +216,10 @@ def run_job(job: Job):
             job.finish({"type": "error", "message": f"{type(e).__name__}: {e}"})
 
 
+def running_jobs() -> dict[str, str]:
+    return {j.claim_no: j.id for j in JOBS.values() if not j.done}
+
+
 @asynccontextmanager
 async def lifespan(_app):
     if llm_configured() and not os.getenv("FINAUDIT_NO_WARMUP"):  # 后台预加载检索模型（CPU 上约半分钟），第一次审核不用等
@@ -203,7 +230,7 @@ async def lifespan(_app):
 app = FastAPI(title="FinAudit Agent", docs_url="/api/docs", openapi_url="/api/openapi.json", lifespan=lifespan)
 
 
-# ───────────────────────── 接口 ─────────────────────────
+# ───────────────────────── 公共 ─────────────────────────
 def claim_or_404(s: Session, claim_no: str) -> db.Claim:
     c = s.scalar(select(db.Claim).where(db.Claim.claim_no == claim_no, db.Claim.is_history.is_(False)))
     if c is None:
@@ -224,47 +251,79 @@ def latest_reviews(s: Session, claim_ids: list[int]) -> dict[int, db.ReviewRecor
     return {r.claim_id: r for r in rows}
 
 
+def short(text: str, n: int = 80) -> str:
+    text = text.replace("\n", " ")
+    return text if len(text) <= n else text[:n] + "…"
+
+
+def actor_zh(actor: str, actor_type: str) -> str:
+    if actor.startswith("finaudit-"):
+        return f"{MODE_ZH.get(actor.removeprefix('finaudit-'), 'AI')}助手" if actor.endswith("agent") else "规则快审"
+    return {"human": f"{actor}（人工）", "system": actor}.get(actor_type, actor)
+
+
 @app.get("/api/health")
 def health():
-    return {"ok": True, "llm": llm_configured(), "agents_ready": _agents is not None}
+    return {"ok": True, "llm": llm_configured(), "agents_ready": _agents is not None, "vlm": vlm_online()}
 
 
-@app.get("/api/overview")
-def overview():
+# ───────────────────────── 工作台首页 ─────────────────────────
+@app.get("/api/home")
+def home():
     with store.session() as s:
-        claims = s.scalars(select(db.Claim).where(db.Claim.is_history.is_(False))).all()
-        ok = [c for c in claims if reviewable(c)]
-        by_status = Counter(c.status for c in ok)
-        by_subtype = Counter(c.subtype for c in ok)
-        n_reviewable = len(ok)
-        n_reviews = s.scalar(select(func.count(db.ReviewRecord.id)))
-        n_human = s.scalar(select(func.count(db.HumanReview.id)))
-        modes = Counter(r for (r,) in s.execute(select(db.ReviewRecord.decision)))
-    evals = {}
-    for tag, label in (("rules-gt", "规则引擎 + 真值字段（上限）"), ("rules-d0l", "规则引擎 + D0-L 读单"),
-                       ("rules-d2", "规则引擎 + D2 读单"), ("agent-d2-v3", "完整 Agent + D2 读单")):
+        claims = [c for c in s.scalars(select(db.Claim).where(db.Claim.is_history.is_(False))) if reviewable(c)]
+        by = Counter(c.status for c in claims)
+        today = dt.datetime.combine(dt.date.today(), dt.time())
+        recs = s.scalars(select(db.ReviewRecord).order_by(db.ReviewRecord.id.desc())).all()
+        today_recs = [r for r in recs if r.created_at >= today]
+        dec = Counter(r.decision for r in today_recs)
+        pend = [c for c in claims if c.status == Status.PENDING_HUMAN.value][:6]
+        last = latest_reviews(s, [c.id for c in pend])
+
+        def brief(c, r=None):
+            e = s.get(db.Employee, c.employee_id)
+            return {"claim_no": c.claim_no, "title": c.title, "subtype_label": SUBTYPE_ZH.get(c.subtype),
+                    "employee": e.name, "total": c.total_amount, "status": c.status, "status_label": STATUS_ZH.get(c.status),
+                    **({"decision": r.decision, "decision_label": H.DECISION_ZH.get(r.decision), "mode": MODE_ZH.get(r.mode),
+                        "reason": short(H.text(r.reason, claim_no_of), 90), "seconds": r.seconds,
+                        "at": str(r.created_at)[:16]} if r else {})}
+
+        recent = [brief(s.get(db.Claim, r.claim_id), r) for r in recs[:8]]
+        return {"pending": by.get("submitted", 0),
+                "pending_human": by.get("pending_human", 0), "today_reviews": len(today_recs),
+                "today_decisions": {H.DECISION_ZH[k]: v for k, v in dec.items()},
+                "avg_seconds": round(sum(r.seconds for r in today_recs) / len(today_recs), 1) if today_recs else None,
+                "human_reviews": s.scalar(select(func.count(db.HumanReview.id))),
+                "pending_human_list": [brief(c, last.get(c.id)) for c in pend], "recent": recent,
+                "llm": llm_configured()}
+
+
+@app.get("/api/metrics")
+def metrics():
+    """系统效果页：离线评测结果（只读评测输出文件）。"""
+    evals = []
+    for tag, label in (("rules-gt", "规则引擎 + 单据真实内容（理论上限）"), ("rules-d0l", "规则引擎 + OCR 文字识别"),
+                       ("rules-d2", "规则引擎 + 视觉模型识别"), ("agent-d2-v3", "完整 AI 审核 + 视觉模型识别")):
         p = DATA / "eval" / "runs" / f"{tag}.json"
         if p.exists():
             m = json.loads(p.read_text(encoding="utf-8"))
-            evals[tag] = {"label": label, "written": {k: v for k, v in m["written"].items() if k != "confusion"},
+            evals.append({"tag": tag, "label": label,
+                          "written": {k: v for k, v in m["written"].items() if k != "confusion"},
                           "all": {k: v for k, v in m["all"].items() if k != "confusion"},
                           "llm_calls_per_claim": m["llm_calls_per_claim"], "tokens_per_claim": m["tokens_per_claim"],
-                          "seconds_per_claim": m["seconds_per_claim"]}
-    return {"claims": len(claims), "reviewable": n_reviewable, "reviews": n_reviews, "human_reviews": n_human,
-            "by_status": [{"status": k, "label": STATUS_ZH.get(k, k), "count": v} for k, v in by_status.most_common()],
-            "by_subtype": [{"subtype": k, "label": SUBTYPE_ZH.get(k, k), "count": v} for k, v in by_subtype.most_common()],
-            "review_decisions": [{"decision": k, "label": DECISION_ZH.get(k, k), "count": v} for k, v in modes.items()],
-            "evals": evals, "llm": llm_configured()}
+                          "seconds_per_claim": m["seconds_per_claim"], "injection": m.get("injection")})
+    return {"evals": evals}
 
 
+# ───────────────────────── 单据 ─────────────────────────
 @app.get("/api/claims")
 def list_claims(status: str | None = None, subtype: str | None = None, q: str | None = None,
-                reviewable_only: bool = True, page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100)):
+                page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100)):
     with store.session() as s:
         stmt = (select(db.Claim, db.Employee, db.Department)
                 .join(db.Employee, db.Claim.employee_id == db.Employee.id)
                 .join(db.Department, db.Employee.department_id == db.Department.id)
-                .where(db.Claim.is_history.is_(False)).order_by(db.Claim.claim_no))
+                .where(db.Claim.is_history.is_(False)).order_by(db.Claim.id.desc()))
         if status:
             stmt = stmt.where(db.Claim.status == status)
         if subtype:
@@ -272,18 +331,21 @@ def list_claims(status: str | None = None, subtype: str | None = None, q: str | 
         if q:
             like = f"%{q.strip()}%"
             stmt = stmt.where(db.Claim.claim_no.like(like) | db.Claim.title.like(like) | db.Employee.name.like(like))
-        rows = [r for r in s.execute(stmt).all() if not reviewable_only or reviewable(r[0])]
+        rows = [r for r in s.execute(stmt).all() if reviewable(r[0])]
         total = len(rows)
         rows = rows[(page - 1) * size: page * size]
         last = latest_reviews(s, [c.id for c, _, _ in rows])
+        run = running_jobs()
         items = []
         for c, e, d in rows:
             r = last.get(c.id)
             items.append({"claim_no": c.claim_no, "subtype": c.subtype, "subtype_label": SUBTYPE_ZH.get(c.subtype),
                           "title": c.title, "employee": e.name, "department": d.name, "total": c.total_amount,
                           "submit_date": str(c.submit_date), "status": c.status, "status_label": STATUS_ZH.get(c.status),
-                          "attachments": len(c.attachments), "reviewable": reviewable(c),
-                          "last_decision": r.decision if r else None, "last_mode": r.mode if r else None})
+                          "attachments": len(c.attachments), "uploaded": any(a.att_no.startswith("UP") for a in c.attachments),
+                          "running": c.claim_no in run,
+                          "last_decision": r.decision if r else None, "last_mode": MODE_ZH.get(r.mode) if r else None,
+                          "last_reason": short(H.text(r.reason, claim_no_of), 60) if r else None})
         return {"total": total, "items": items}
 
 
@@ -316,30 +378,31 @@ def claim_detail(claim_no: str):
             path = DATA / a.file_path
             w, h = image_size(str(path))
             item = {"att_no": a.att_no, "url": f"/api/attachments/{a.att_no}/image", "width": w, "height": h,
-                    "parsed": parsed(a.att_no), "kind": None, "kind_label": "未解析", "fields": []}
+                    "parsed": parsed(a.att_no), "kind": None, "kind_label": "未识别", "fields": []}
             if item["parsed"]:
                 d = parse_doc(a.att_no, str(path))
-                item["kind"], item["kind_label"] = d.kind, KIND_ZH.get(d.kind, d.kind)
-                item["fields"] = [{"name": k, "label": field_label(d.kind, k), "value": f.value, "bbox": f.bbox,
-                                   "conf": f.conf} for k, f in d.fields.items() if f.value not in (None, "")]
+                item["kind"], item["kind_label"], item["fields"] = d.kind, KIND_ZH.get(d.kind, d.kind), doc_fields(d)
             atts.append(item)
         out["attachments"] = atts
+        kinds = {a["att_no"]: a["kind"] for a in atts}
         reviews = s.scalars(select(db.ReviewRecord).where(db.ReviewRecord.claim_id == c.id)
                             .order_by(db.ReviewRecord.id.desc())).all()
-        out["reviews"] = [{"id": r.id, "mode": r.mode, "decision": r.decision, "decision_label": DECISION_ZH.get(r.decision),
-                           "reason": r.reason, "worksheet": r.worksheet, "trace": r.trace, "seconds": r.seconds,
+        out["reviews"] = [{"id": r.id, "mode": r.mode, "mode_zh": MODE_ZH.get(r.mode), "decision": r.decision,
+                           "decision_label": H.DECISION_ZH.get(r.decision), "reason": r.reason,
+                           "reason_zh": H.text(r.reason, claim_no_of), "worksheet": H.worksheet(r.worksheet, claim_no_of, kinds),
+                           "trace": [{**ev, "zh": H.narrate(ev, claim_no_of)} for ev in r.trace], "seconds": r.seconds,
                            "llm_calls": len(r.usage), "tokens": sum(u.get("prompt_tokens", 0) + u.get("completion_tokens", 0)
                                                                      for u in r.usage),
                            "created_at": str(r.created_at)} for r in reviews]
         logs = s.scalars(select(db.AuditLog).where(db.AuditLog.claim_id == c.id).order_by(db.AuditLog.id)).all()
         out["audit_logs"] = [{"from": l.from_status, "to": l.to_status, "from_label": STATUS_ZH.get(l.from_status),
-                              "to_label": STATUS_ZH.get(l.to_status), "actor": l.actor, "actor_type": l.actor_type,
-                              "reason": l.reason, "at": str(l.created_at)} for l in logs]
+                              "to_label": STATUS_ZH.get(l.to_status), "actor": l.actor, "actor_zh": actor_zh(l.actor, l.actor_type),
+                              "actor_type": l.actor_type, "reason": l.reason, "at": str(l.created_at)} for l in logs]
         hr = s.scalars(select(db.HumanReview).where(db.HumanReview.claim_id == c.id).order_by(db.HumanReview.id)).all()
         out["human_reviews"] = [{"agent_decision": h.agent_decision, "human_decision": h.human_decision,
                                  "comment": h.comment, "reviewer": h.reviewer, "changed_status": h.changed_status,
                                  "at": str(h.created_at)} for h in hr]
-        out["running_job"] = next((j.id for j in JOBS.values() if j.claim_no == claim_no and not j.done), None)
+        out["running_job"] = running_jobs().get(claim_no)
         return out
 
 
@@ -366,10 +429,10 @@ def start_review(claim_no: str, body: ReviewIn):
         if c.status != Status.SUBMITTED.value:
             raise HTTPException(409, f"单据当前状态为“{STATUS_ZH.get(c.status)}”，只有待审核的单据可以发起审核")
         if not reviewable(c):
-            raise HTTPException(409, "单据附件还没有解析结果（需要启动视觉模型服务）")
+            raise HTTPException(409, "单据附件还没有识别结果")
     if body.mode == "agent" and not llm_configured():
-        raise HTTPException(409, "未配置大模型（.env 中的 LLM_API_KEY），只能使用“仅规则”模式")
-    if any(j.claim_no == claim_no and not j.done for j in JOBS.values()):
+        raise HTTPException(409, "未配置大模型（.env 中的 LLM_API_KEY），只能使用“规则快审”")
+    if claim_no in running_jobs():
         raise HTTPException(409, "这张单据正在审核中")
     job = Job(claim_no, body.mode)
     JOBS[job.id] = job
@@ -414,14 +477,14 @@ class HumanIn(BaseModel):
 
 @app.post("/api/claims/{claim_no}/human")
 def human_review(claim_no: str, body: HumanIn):
-    """待人工复核的单据：人工给出结论（经状态机）。已有 Agent 结论的单据：记录抽检意见（不改变状态）。"""
+    """待人工复核的单据：人工给出结论（经状态机）。已有 AI 结论的单据：记录复核意见（不改变状态）。"""
     with store.lock, store.session() as s:
         c = claim_or_404(s, claim_no)
         last = latest_reviews(s, [c.id]).get(c.id)
         changed = c.status == Status.PENDING_HUMAN.value
         if not changed and (last is None or c.status not in (Status.APPROVED.value, Status.REJECTED.value,
                                                              Status.PENDING_MATERIALS.value)):
-            raise HTTPException(409, "只有待人工复核的单据，或已由 Agent 给出结论的单据，可以提交人工意见")
+            raise HTTPException(409, "只有待人工复核的单据，或已由 AI 给出结论的单据，可以提交人工意见")
         if changed:
             try:
                 transition(s, claim_no, TO_STATUS[body.decision], actor=body.reviewer, actor_type=Actor.HUMAN,
@@ -438,7 +501,7 @@ def human_review(claim_no: str, body: HumanIn):
 @app.post("/api/claims/{claim_no}/reset")
 def reset_claim(claim_no: str):
     """演示用：把单据恢复为待审核（保留审核记录），并撤销它登记的票号。"""
-    if any(j.claim_no == claim_no and not j.done for j in JOBS.values()):
+    if claim_no in running_jobs():
         raise HTTPException(409, "这张单据正在审核中")
     with store.lock, store.session() as s:
         c = claim_or_404(s, claim_no)
@@ -455,12 +518,232 @@ def reset_claim(claim_no: str):
 
 @app.post("/api/admin/reset")
 def reset_all():
-    """演示用：丢弃演示库，从原始数据重新复制。"""
-    if any(not j.done for j in JOBS.values()):
+    """演示用：丢弃演示库，从原始数据重新复制（新建的报销单也会清除）。"""
+    if running_jobs():
         raise HTTPException(409, "有审核任务正在进行")
     store.reset()
     parse_doc.cache_clear()
     return {"ok": True}
+
+
+# ───────────────────────── 上传与识别 ─────────────────────────
+def ingest(raw: bytes) -> dict:
+    try:
+        no, _, _ = intake.save(raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not vlm_online() and not llm_configured():
+        raise HTTPException(409, "没有可用的识别模型：视觉模型服务未启动，也未配置文本大模型")
+    try:
+        return upload_view(intake.parse(no))
+    except Exception as e:
+        raise HTTPException(502, f"识别失败：{type(e).__name__}: {e}")
+
+
+@app.post("/api/uploads")
+async def upload(request: Request):
+    """请求体为图片本身（JPG / PNG）。保存并识别，返回识别结果。"""
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(400, "没有收到文件")
+    return await _in_pool(ingest, raw)
+
+
+async def _in_pool(fn, *args):
+    import asyncio
+    return await asyncio.get_running_loop().run_in_executor(POOL, fn, *args)
+
+
+@app.get("/api/uploads/{no}/image")
+def upload_image(no: str):
+    p = intake.path(no)
+    if p is None:
+        raise HTTPException(404, "没有这张票据")
+    return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+
+
+@app.post("/api/quickcheck/{no}")
+def quickcheck(no: str, date: dt.date | None = None):
+    """对一张已上传并识别的票据做快检：抬头、查验、查重、时限（按 date 计算，默认今天）。"""
+    d = intake.doc(no)
+    if d is None:
+        raise HTTPException(404, "没有这张票据的识别结果")
+    day = date or dt.date.today()
+    with store.session() as s:
+        return {"att_no": no, "date": str(day), "checks": quick_checks(s, d, day),
+                "is_invoice": d.kind in INVOICE_KINDS}
+
+
+# 示例票据：从测试集挑几张，方便没有票据照片时体验
+@lru_cache(maxsize=1)
+def samples() -> dict:
+    labels = [json.loads(l) for l in open(DATA / "dataset" / "labels.jsonl", encoding="utf-8")]
+    kinds = {}
+    for l in open(DATA / "dataset" / "attachments_truth.jsonl", encoding="utf-8"):
+        a = json.loads(l)
+        kinds[a["att_no"]] = (a["kind"], a["claim_no"])
+    test = [l for l in labels if l["split"] == "test"]
+    out = {"quick": [], "claims": []}
+
+    with store.session() as s:
+        submit = {c.claim_no: str(c.submit_date) for c in s.scalars(select(db.Claim).where(db.Claim.is_history.is_(False)))}
+
+    def pick(code, title, desc):
+        for l in test:
+            for v in l["violations"]:
+                if v["code"] == code and v["evidence"] and kinds.get(v["evidence"][0], ("",))[0] in INVOICE_KINDS:
+                    return {"key": v["evidence"][0], "title": title, "desc": desc, "date": submit[l["claim_no"]]}
+
+    clean = next(l for l in test if l["expected_outcome"] == "approve" and l["subtype"] == "office")
+    clean_inv = next(a for a, (k, c) in kinds.items() if c == clean["claim_no"] and k == "vat_invoice")
+    out["quick"] = [x for x in [
+        {"key": clean_inv, "title": "正常发票", "desc": "一张合规的办公用品发票", "date": submit[clean["claim_no"]]},
+        pick("C_DUPLICATE", "已报销过的发票", "这张发票以前报销过"),
+        pick("C_TITLE_WRONG", "抬头不对的发票", "购买方不是本公司"),
+        pick("C_OVERDUE", "过期的发票", "开票超过 180 天"),
+    ] if x]
+    for sub, title in (("office", "办公用品报销"), ("travel", "差旅报销")):
+        c = next(l for l in test if l["expected_outcome"] == "approve" and l["subtype"] == sub
+                 and sum(1 for _, (k, cn) in kinds.items() if cn == l["claim_no"]) <= 8)
+        out["claims"].append({"key": c["claim_no"], "title": title,
+                              "attachments": [a for a, (k, cn) in kinds.items() if cn == c["claim_no"]]})
+    return out
+
+
+@app.get("/api/samples")
+def list_samples():
+    return {"quick": samples()["quick"], "claims": [{"key": c["key"], "title": c["title"], "count": len(c["attachments"])}
+                                                    for c in samples()["claims"]]}
+
+
+def sample_image(att_no: str) -> bytes:
+    with store.session() as s:
+        a = s.scalar(select(db.Attachment).where(db.Attachment.att_no == att_no))
+        if a is None:
+            raise HTTPException(404, "没有这个示例")
+        return (DATA / a.file_path).read_bytes()
+
+
+@app.post("/api/samples/quick/{att_no}")
+async def sample_quick(att_no: str):
+    if att_no not in {q["key"] for q in samples()["quick"]}:
+        raise HTTPException(404, "没有这个示例")
+    return await _in_pool(ingest, sample_image(att_no))
+
+
+@app.get("/api/samples/claims/{key}")
+def sample_claim(key: str):
+    """示例报销单：返回报销人、类型、事由、行程，以及要上传的附件编号（前端逐张上传识别，可看到进度）。"""
+    c = next((x for x in samples()["claims"] if x["key"] == key), None)
+    if c is None:
+        raise HTTPException(404, "没有这个示例")
+    with store.session() as s:
+        cl = s.scalar(select(db.Claim).where(db.Claim.claim_no == key))
+        e = s.get(db.Employee, cl.employee_id)
+        return {"emp_no": e.emp_no, "subtype": cl.subtype, "title": cl.title, "trip": cl.trip,
+                "submit_date": str(cl.submit_date),
+                "attachments": c["attachments"],
+                "allowance": [{"category": l.category, "description": l.description, "amount": l.amount,
+                               "date": str(l.occurred_date) if l.occurred_date else None, "days": l.days}
+                              for l in cl.lines if not l.attachment_no]}
+
+
+@app.post("/api/samples/attachment/{att_no}")
+async def sample_attachment(att_no: str):
+    if not any(att_no in c["attachments"] for c in samples()["claims"]):
+        raise HTTPException(404, "没有这个示例")
+    return await _in_pool(ingest, sample_image(att_no))
+
+
+# ───────────────────────── 新建报销单 ─────────────────────────
+@app.get("/api/employees")
+def employees(q: str = ""):
+    with store.session() as s:
+        stmt = select(db.Employee, db.Department).join(db.Department, db.Employee.department_id == db.Department.id)
+        if q:
+            stmt = stmt.where(db.Employee.name.like(f"%{q}%") | db.Employee.emp_no.like(f"%{q}%"))
+        rows = s.execute(stmt.order_by(db.Employee.emp_no).limit(30)).all()
+        return [{"emp_no": e.emp_no, "name": e.name, "department": d.name, "title": e.title, "grade": e.grade,
+                 "base_city": e.base_city} for e, d in rows]
+
+
+@app.post("/api/suggest-line/{no}")
+def suggest(no: str, subtype: str = "office"):
+    d = intake.doc(no)
+    if d is None:
+        raise HTTPException(404, "没有这张票据的识别结果")
+    return {"line": suggest_line(d, subtype)}
+
+
+class LineIn(BaseModel):
+    category: str = PField(..., min_length=1, max_length=32)
+    description: str = PField("", max_length=128)
+    amount: float = PField(..., ge=0, le=10_000_000)
+    date: dt.date | None = None
+    days: int | None = PField(None, ge=0, le=365)
+    attachment_no: str | None = None
+
+
+class TripIn(BaseModel):
+    destination: str = PField(..., min_length=1, max_length=16)
+    start: dt.date
+    end: dt.date
+    purpose: str = PField("", max_length=128)
+
+
+class ClaimIn(BaseModel):
+    emp_no: str
+    subtype: str = PField(..., pattern="^(travel|office|entertain|meeting|telecom|taxi)$")
+    title: str = PField(..., min_length=2, max_length=128)
+    trip: TripIn | None = None
+    submit_date: dt.date | None = None
+    lines: list[LineIn] = PField(..., min_length=1, max_length=50)
+    attachments: list[str] = PField(..., min_length=1, max_length=30)
+
+
+@app.post("/api/claims")
+def create_claim(body: ClaimIn):
+    """新建报销单（状态为待审核）。附件须是已上传并识别的票据。"""
+    if body.subtype == "travel" and body.trip is None:
+        raise HTTPException(422, "差旅报销须填写出差地点和日期")
+    if body.trip and body.trip.end < body.trip.start:
+        raise HTTPException(422, "出差结束日期早于开始日期")
+    atts = list(dict.fromkeys(body.attachments))
+    for no in atts:
+        if not intake.parsed(no):
+            raise HTTPException(422, f"附件 {no} 还没有识别结果")
+    for l in body.lines:
+        if l.attachment_no and l.attachment_no not in atts:
+            raise HTTPException(422, f"明细引用的附件 {l.attachment_no} 不在附件列表中")
+    with store.lock, store.session() as s:
+        e = s.scalar(select(db.Employee).where(db.Employee.emp_no == body.emp_no))
+        if e is None:
+            raise HTTPException(422, "没有这个员工")
+        dept = s.get(db.Department, e.department_id)
+        if s.scalar(select(func.count(db.Attachment.id)).where(db.Attachment.att_no.in_(atts))):
+            raise HTTPException(409, "有附件已经提交过，请重新上传")
+        n = s.scalar(select(func.count(db.Claim.id)).where(db.Claim.claim_no.like("BXU%"))) + 1
+        claim_no = f"BXU{dt.date.today():%y%m%d}{n:04d}"
+        c = db.Claim(claim_no=claim_no, claim_type="travel" if body.subtype == "travel" else "expense",
+                     subtype=body.subtype, employee_id=e.id, cost_center_id=dept.cost_center_id,
+                     budget_subject=SUBJECT[body.subtype], title=body.title,
+                     submit_date=body.submit_date or dt.date.today(),
+                     total_amount=round(sum(l.amount for l in body.lines), 2),
+                     trip=jsonable(body.trip.model_dump()) if body.trip else None, is_history=False,
+                     status=Status.SUBMITTED.value)
+        s.add(c)
+        s.flush()
+        for no in atts:
+            p = intake.path(no)
+            s.add(db.Attachment(att_no=no, claim_id=c.id, file_path=str(p.relative_to(DATA)),
+                                sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
+        for l in body.lines:
+            s.add(db.ClaimLine(claim_id=c.id, category=l.category, description=l.description or l.category,
+                               amount=round(l.amount, 2), occurred_date=l.date, days=l.days, attachment_no=l.attachment_no))
+        s.add(db.AuditLog(claim_id=c.id, from_status=Status.DRAFT.value, to_status=Status.SUBMITTED.value,
+                          actor=e.name, actor_type=Actor.HUMAN.value, reason="提交报销单"))
+        s.commit()
+        return {"claim_no": claim_no}
 
 
 @app.exception_handler(WorkflowError)

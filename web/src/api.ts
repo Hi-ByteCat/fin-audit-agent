@@ -11,9 +11,11 @@ export interface ClaimRow {
   status: string
   status_label: string
   attachments: number
-  reviewable: boolean
+  uploaded: boolean
+  running: boolean
   last_decision: string | null
   last_mode: string | null
+  last_reason: string | null
 }
 
 export interface FieldInfo {
@@ -22,6 +24,7 @@ export interface FieldInfo {
   value: string
   bbox: number[] | null
   conf: string
+  conf_zh: string
 }
 
 export interface AttachmentInfo {
@@ -33,23 +36,30 @@ export interface AttachmentInfo {
   kind: string | null
   kind_label: string
   fields: FieldInfo[]
+  method?: string
+  seconds?: number
 }
 
 export interface Evidence {
   att_no: string
   field?: string
+  field_label?: string | null
   value?: string | null
   bbox?: number[] | null
   conf?: string
+  conf_zh?: string
 }
 
 export interface CheckItem {
   code: string
   title: string
+  title_zh: string
   ref: string
   action: string
   status: string
+  status_zh: string
   detail: string
+  detail_zh: string
   evidence: Evidence[]
   source: string
   highlight?: boolean
@@ -60,7 +70,14 @@ export interface Worksheet {
   subtype: string
   items: CheckItem[]
   notes: string[]
+  notes_zh: string[]
   policies: Record<string, string>
+}
+
+export interface Narration {
+  kind: string // stage / info / tool / fix / warn / blocked / decision / say / done / error
+  title: string
+  text: string
 }
 
 export interface TraceEvent {
@@ -70,15 +87,18 @@ export interface TraceEvent {
   args?: Record<string, unknown>
   result?: Record<string, unknown>
   content?: string
+  zh?: Narration
   [k: string]: unknown
 }
 
 export interface ReviewInfo {
   id: number
   mode: string
+  mode_zh: string
   decision: string
   decision_label: string
   reason: string
+  reason_zh: string
   worksheet: Worksheet
   trace: TraceEvent[]
   seconds: number
@@ -109,10 +129,21 @@ export interface ClaimDetail {
   }
   attachments: AttachmentInfo[]
   reviews: ReviewInfo[]
-  audit_logs: { from: string; to: string; from_label: string; to_label: string; actor: string; actor_type: string; reason: string; at: string }[]
+  audit_logs: { from: string; to: string; from_label: string; to_label: string; actor: string; actor_zh: string; actor_type: string; reason: string; at: string }[]
   human_reviews: { agent_decision: string | null; human_decision: string; comment: string; reviewer: string; changed_status: boolean; at: string }[]
   running_job: string | null
 }
+
+export interface QuickCheck {
+  title: string
+  status: string
+  detail: string
+  suggest?: string
+}
+
+export interface Employee { emp_no: string; name: string; department: string; title: string; grade: number; base_city: string }
+
+export interface Line { category: string; description: string; amount: number | null; date: string | null; days?: number | null; attachment_no?: string | null }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...init })
@@ -128,23 +159,42 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return r.json() as Promise<T>
 }
 
+const post = <T>(url: string, body?: unknown) => request<T>(url, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) })
+const enc = encodeURIComponent
+
 export const api = {
-  health: () => request<{ ok: boolean; llm: boolean; agents_ready: boolean }>('/api/health'),
-  overview: () => request<Record<string, any>>('/api/overview'),
+  health: () => request<{ ok: boolean; llm: boolean; agents_ready: boolean; vlm: boolean }>('/api/health'),
+  home: () => request<Record<string, any>>('/api/home'),
+  metrics: () => request<{ evals: Record<string, any>[] }>('/api/metrics'),
   claims: (params: Record<string, string | number | boolean | undefined>) => {
     const q = new URLSearchParams()
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, String(v))
     return request<{ total: number; items: ClaimRow[] }>(`/api/claims?${q}`)
   },
-  claim: (no: string) => request<ClaimDetail>(`/api/claims/${encodeURIComponent(no)}`),
-  review: (no: string, mode: string) =>
-    request<{ job_id: string }>(`/api/claims/${encodeURIComponent(no)}/review`, { method: 'POST', body: JSON.stringify({ mode }) }),
+  claim: (no: string) => request<ClaimDetail>(`/api/claims/${enc(no)}`),
+  review: (no: string, mode: string) => post<{ job_id: string }>(`/api/claims/${enc(no)}/review`, { mode }),
   human: (no: string, body: { decision: string; comment: string; reviewer: string }) =>
-    request<{ ok: boolean; changed_status: boolean; status: string }>(`/api/claims/${encodeURIComponent(no)}/human`, {
-      method: 'POST', body: JSON.stringify(body),
-    }),
-  reset: (no: string) => request<{ ok: boolean }>(`/api/claims/${encodeURIComponent(no)}/reset`, { method: 'POST' }),
-  resetAll: () => request<{ ok: boolean }>('/api/admin/reset', { method: 'POST' }),
+    post<{ ok: boolean; changed_status: boolean; status: string }>(`/api/claims/${enc(no)}/human`, body),
+  reset: (no: string) => post<{ ok: boolean }>(`/api/claims/${enc(no)}/reset`),
+  resetAll: () => post<{ ok: boolean }>('/api/admin/reset'),
+  upload: async (file: File) => {
+    const r = await fetch('/api/uploads', { method: 'POST', body: file, headers: { 'Content-Type': file.type || 'application/octet-stream' } })
+    if (!r.ok) {
+      let msg = `${r.status}`
+      try { msg = (await r.json()).detail || msg } catch { /* 不是 JSON */ }
+      throw new Error(msg)
+    }
+    return (await r.json()) as AttachmentInfo
+  },
+  quickcheck: (no: string, date: string) =>
+    post<{ checks: QuickCheck[]; is_invoice: boolean; date: string }>(`/api/quickcheck/${enc(no)}?date=${enc(date)}`),
+  samples: () => request<{ quick: { key: string; title: string; desc: string; date: string }[]; claims: { key: string; title: string; count: number }[] }>('/api/samples'),
+  sampleQuick: (key: string) => post<AttachmentInfo>(`/api/samples/quick/${enc(key)}`),
+  sampleClaim: (key: string) => request<{ emp_no: string; subtype: string; title: string; submit_date: string; trip: Record<string, string> | null; attachments: string[]; allowance: Line[] }>(`/api/samples/claims/${enc(key)}`),
+  sampleAttachment: (att: string) => post<AttachmentInfo>(`/api/samples/attachment/${enc(att)}`),
+  employees: (q: string) => request<Employee[]>(`/api/employees?q=${enc(q)}`),
+  suggestLine: (no: string, subtype: string) => post<{ line: Line | null }>(`/api/suggest-line/${enc(no)}?subtype=${enc(subtype)}`),
+  createClaim: (body: Record<string, unknown>) => post<{ claim_no: string }>('/api/claims', body),
 }
 
 /** 订阅审核进度（SSE）。返回关闭函数。 */

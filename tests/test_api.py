@@ -39,11 +39,12 @@ def run_review(client, claim_no, mode="rules"):
 def test_list_and_detail(client):
     r = client.get("/api/claims", params={"size": 5}).json()
     assert r["total"] >= 100 and len(r["items"]) == 5
-    assert all(i["reviewable"] and i["status"] == "submitted" for i in r["items"])
+    assert all(i["status"] == "submitted" and not i["uploaded"] for i in r["items"])
     d = client.get(f"/api/claims/{r['items'][0]['claim_no']}").json()
     assert d["attachments"] and d["attachments"][0]["fields"]
     f = d["attachments"][0]["fields"][0]
-    assert {"name", "label", "value", "bbox", "conf"} <= set(f)
+    assert {"name", "label", "value", "bbox", "conf", "conf_zh"} <= set(f)
+    assert not any("_" in x["label"] for a in d["attachments"] for x in a["fields"])  # 页面上不出现字段英文名
     img = client.get(d["attachments"][0]["url"])
     assert img.status_code == 200 and img.headers["content-type"] == "image/jpeg"
     assert client.get("/api/claims/NOPE").status_code == 404
@@ -57,8 +58,12 @@ def test_review_flow_and_feedback(client):
     stages = [e["name"] for e in events if e["type"] == "stage"]
     assert stages[:4] == ["parse", "parse_done", "rules", "rules_done"]
     assert events[-1]["type"] == "done" and events[-1]["decision"] == "reject"
+    assert all("zh" in e for e in events)
     d = client.get(f"/api/claims/{no}").json()
     assert d["status"] == "rejected" and len(d["reviews"]) == 1
+    rv = d["reviews"][0]
+    assert all(i["title_zh"] and i["status_zh"] in ("符合", "不符合", "待确认") for i in rv["worksheet"]["items"])
+    assert "_" not in rv["reason_zh"] and "#" not in rv["reason_zh"]
     assert [l["to"] for l in d["audit_logs"]] == ["in_review", "rejected"]
     # 已有结论：不能再次审核；人工意见只记录，不改变状态
     assert client.post(f"/api/claims/{no}/review", json={"mode": "rules"}).status_code == 409
@@ -82,3 +87,37 @@ def test_escalated_claim_needs_human(client):
     d = client.get(f"/api/claims/{no}").json()
     assert d["human_reviews"][0]["agent_decision"] == "escalate"
     assert d["audit_logs"][-1]["actor_type"] == "human"
+
+
+def test_humanize():
+    from finaudit.api import humanize as H
+    t = H.text("核验项 P_CONTRACT_UNSTAMPED（CG-01）为 uncertain：ATT003219.stamp_a 无读数（None），已于单据 #7 报销",
+               claim_no_of=lambda i: f"BX{i:03d}")
+    assert t == "「合同双方已盖章」（CG-01）为待确认：ATT003219 的甲方盖章无读数（未识别出），已于报销单 BX007 报销"
+    assert H.field_label("total", "train_ticket") == "票价" and H.field_label("total", "vat_invoice") != "票价"
+    z = H.narrate({"type": "tool", "name": "approve", "args": {"reason": "x"}, "result": {"ok": False, "error": "仍有 C_DUPLICATE"}})
+    assert z["kind"] == "blocked" and "「票据未重复报销」" in z["text"]
+
+
+def test_quick_checks():
+    """票据快检：用真值字段构造票据，检查查重和时限；票号读错一位时给出查验平台中的候选。"""
+    import datetime as dt
+    from sqlalchemy.orm import Session
+    from evaluation.audit import gt_parser
+    from finaudit import db
+    from finaudit.api.intake import quick_checks
+    from finaudit.audit.materials import Field
+    lab = labels()
+    dup = next(v["evidence"][0] for l in lab.values() if l["split"] == "test" for v in l["violations"]
+               if v["code"] == "C_DUPLICATE")
+    d = gt_parser()(dup, Path("."))
+    with Session(db.make_engine(str(DATA / "finaudit.db"))) as s:
+        issued = dt.date.fromisoformat(d.text("issue_date"))
+        r = {c["title"]: c for c in quick_checks(s, d, issued + dt.timedelta(days=10))}
+        assert r["未重复报销"]["status"] == "fail" and r["发票查验"]["status"] == "pass"
+        assert r["在报销时限内"]["status"] == "pass"
+        assert {c["title"]: c for c in quick_checks(s, d, issued + dt.timedelta(days=200))}["在报销时限内"]["status"] == "fail"
+        no = d.text("invoice_no")
+        d.fields["invoice_no"] = Field(no[:-1] + ("0" if no[-1] != "0" else "1"), None, "high")  # 读错最后一位
+        r = {c["title"]: c for c in quick_checks(s, d, issued)}
+        assert r["发票查验"]["status"] == "uncertain" and r["发票查验"]["suggest"] == no

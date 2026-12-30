@@ -19,7 +19,11 @@ case "${1:-}" in
     for _ in $(seq 30); do curl -sf "127.0.0.1:$PORT/api/health" > /dev/null && break; sleep 1; done
     if running; then echo "已启动（PID $(cat "$PID_FILE")），http://127.0.0.1:$PORT"; else echo "启动失败，见 logs/api.log"; exit 1; fi ;;
   stop)
-    if running; then kill "$(cat "$PID_FILE")"; echo "已停止"; else echo "没有在运行"; fi
+    if running; then
+      kill "$(cat "$PID_FILE")"
+      for _ in $(seq 20); do running || break; sleep 0.5; done
+      echo "已停止"
+    else echo "没有在运行"; fi
     rm -f "$PID_FILE" ;;
   status)
     if running; then echo "运行中（PID $(cat "$PID_FILE")）"; curl -s "127.0.0.1:$PORT/api/health"; echo; else echo "没有在运行"; fi ;;

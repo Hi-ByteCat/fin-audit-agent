@@ -39,9 +39,11 @@ class LLM:
             self.cache.mkdir(parents=True, exist_ok=True)
 
     def chat(self, messages: list, tools: list | None = None, tool_choice: str | None = None,
-             max_tokens: int = 1500, temperature: float = 0.0) -> dict:
-        """返回 {message, usage, cached}。message 是 assistant 消息（可能带 tool_calls）。"""
+             max_tokens: int = 1500, temperature: float = 0.0, json_mode: bool = False) -> dict:
+        """返回 {message, usage, cached}。message 是 assistant 消息（可能带 tool_calls）。json_mode 要求输出 JSON 对象。"""
         body = {"model": self.model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
         if tools:
             body["tools"] = tools
             if tool_choice:

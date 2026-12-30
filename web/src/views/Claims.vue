@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api, type ClaimRow } from '../api'
-import { DECISION_LABEL, DECISION_TYPE, MODE_LABEL, STATUSES, STATUS_TYPE, SUBTYPES, money } from '../utils'
+import { DECISION_LABEL, DECISION_TYPE, STATUSES, STATUS_TYPE, SUBTYPES, money } from '../utils'
 
 const route = useRoute()
 const router = useRouter()
@@ -16,9 +16,11 @@ const f = reactive({
 const rows = ref<ClaimRow[]>([])
 const total = ref(0)
 const loading = ref(false)
+const selected = ref<ClaimRow[]>([])
+let timer: number | undefined
 
-async function load() {
-  loading.value = true
+async function load(quiet = false) {
+  if (!quiet) loading.value = true
   try {
     const r = await api.claims({ ...f, size: 20 })
     rows.value = r.items
@@ -28,6 +30,9 @@ async function load() {
   } finally {
     loading.value = false
   }
+  // 有单据在审核中时每 3 秒刷新一次
+  clearTimeout(timer)
+  if (rows.value.some((r) => r.running)) timer = window.setTimeout(() => load(true), 3000)
 }
 
 function apply(page = 1) {
@@ -36,12 +41,25 @@ function apply(page = 1) {
   for (const [k, v] of Object.entries(f)) if (v && !(k === 'page' && v === 1)) query[k] = String(v)
   router.replace({ query })
 }
-onMounted(load)
+onMounted(() => load())
+onBeforeUnmount(() => clearTimeout(timer))
+
+const canBatch = computed(() => selected.value.filter((r) => r.status === 'submitted' && !r.running))
+async function batch(mode: string) {
+  let n = 0
+  for (const r of canBatch.value) {
+    try { await api.review(r.claim_no, mode); n++ } catch (e) { ElMessage.error(`${r.claim_no}：${(e as Error).message}`) }
+  }
+  ElMessage.success(`已提交 ${n} 张单据审核，完成后状态会自动更新`)
+  load(true)
+}
+const title = computed(() => (f.status === 'pending_human' ? '人工复核' : '报销单'))
 </script>
 
 <template>
   <div class="page">
-    <h1 class="page-title">{{ f.status === 'pending_human' ? '人工复核' : '单据' }}</h1>
+    <h1 class="page-title">{{ title }}</h1>
+    <div v-if="f.status === 'pending_human'" class="card hint">这些单据 AI 拿不准（例如票据看不清、关键信息无法核实），需要你打开单据看原票后给出结论。</div>
     <div class="card">
       <div class="row" style="margin-bottom: 12px">
         <el-select v-model="f.status" placeholder="全部状态" clearable style="width: 140px" @change="apply()">
@@ -52,22 +70,35 @@ onMounted(load)
         </el-select>
         <el-input v-model="f.q" placeholder="单号、事由或报销人" clearable style="width: 240px" @change="apply()" />
         <span class="spacer" />
-        <span class="muted">共 {{ total }} 张</span>
+        <template v-if="canBatch.length">
+          <span class="muted">已选 {{ canBatch.length }} 张待审核</span>
+          <el-button type="primary" size="small" @click="batch('agent')">交给 AI 审核</el-button>
+          <el-button size="small" @click="batch('rules')">规则快审</el-button>
+        </template>
+        <span v-else class="muted">共 {{ total }} 张{{ f.status === 'submitted' || !f.status ? '，勾选待审核的单据可以批量审核' : '' }}</span>
       </div>
-      <el-table :data="rows" v-loading="loading" size="default" class="clickable" @row-click="(r: ClaimRow) => router.push(`/claims/${r.claim_no}`)">
-        <el-table-column prop="claim_no" label="单号" width="140"><template #default="{ row }"><span class="mono">{{ row.claim_no }}</span></template></el-table-column>
-        <el-table-column prop="subtype_label" label="类型" width="110" />
-        <el-table-column prop="title" label="事由" min-width="240" show-overflow-tooltip />
+      <el-table :data="rows" v-loading="loading" row-class-name="clickable" @selection-change="(v: ClaimRow[]) => (selected = v)"
+                @row-click="(r: ClaimRow, col: any) => col?.type !== 'selection' && router.push(`/claims/${r.claim_no}`)">
+        <el-table-column type="selection" width="40" :selectable="(r: ClaimRow) => r.status === 'submitted' && !r.running" />
+        <el-table-column label="单号" width="150">
+          <template #default="{ row }"><span class="mono">{{ row.claim_no }}</span><el-tag v-if="row.uploaded" size="small" type="primary" effect="plain" style="margin-left: 4px">新</el-tag></template>
+        </el-table-column>
+        <el-table-column prop="subtype_label" label="类型" width="100" />
+        <el-table-column prop="title" label="事由" min-width="200" show-overflow-tooltip />
         <el-table-column label="报销人" width="150"><template #default="{ row }">{{ row.employee }} <span class="muted">· {{ row.department }}</span></template></el-table-column>
-        <el-table-column label="金额" width="130" align="right"><template #default="{ row }"><span class="num">{{ money(row.total) }}</span></template></el-table-column>
-        <el-table-column prop="attachments" label="附件" width="60" align="center" />
-        <el-table-column prop="submit_date" label="提交日期" width="110" />
-        <el-table-column label="状态" width="110"><template #default="{ row }"><el-tag :type="STATUS_TYPE[row.status]" size="small">{{ row.status_label }}</el-tag></template></el-table-column>
-        <el-table-column label="最近审核" width="150">
+        <el-table-column label="金额" width="120" align="right"><template #default="{ row }"><span class="num">{{ money(row.total) }}</span></template></el-table-column>
+        <el-table-column prop="submit_date" label="提交日期" width="105" />
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag v-if="row.running" type="primary" size="small">审核中…</el-tag>
+            <el-tag v-else :type="STATUS_TYPE[row.status]" size="small">{{ row.status_label }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="审核意见" min-width="230">
           <template #default="{ row }">
             <template v-if="row.last_decision">
-              <el-tag :type="DECISION_TYPE[row.last_decision]" size="small" effect="plain">{{ DECISION_LABEL[row.last_decision] }}</el-tag>
-              <span class="muted small"> {{ MODE_LABEL[row.last_mode] }}</span>
+              <el-tag :type="DECISION_TYPE[row.last_decision]" size="small" effect="plain">{{ row.last_mode }}：{{ DECISION_LABEL[row.last_decision] }}</el-tag>
+              <div class="muted small reason">{{ row.last_reason }}</div>
             </template>
             <span v-else class="muted">—</span>
           </template>
@@ -81,4 +112,7 @@ onMounted(load)
 
 <style scoped>
 .small { font-size: 12px; }
+.hint { background: #fdf6ec; border-color: #faecd8; color: #8a6d3b; margin-bottom: 16px; }
+.reason { margin-top: 2px; line-height: 1.5; }
+:deep(.clickable) { cursor: pointer; }
 </style>
