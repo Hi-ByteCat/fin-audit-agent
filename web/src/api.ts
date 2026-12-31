@@ -63,6 +63,7 @@ export interface CheckItem {
   evidence: Evidence[]
   source: string
   highlight?: boolean
+  group: string
 }
 
 export interface Worksheet {
@@ -196,6 +197,8 @@ export const api = {
   },
   claim: (no: string) => request<ClaimDetail>(`/api/claims/${enc(no)}`),
   review: (no: string, mode: string) => post<{ job_id: string }>(`/api/claims/${enc(no)}/review`, { mode }),
+  reviewQueue: (mode: string, n: number) => post<{ jobs: Record<string, string> }>('/api/review-queue', { mode, n }),
+  confirm: (claim_nos: string[], reviewer: string) => post<{ ok: boolean; confirmed: string[] }>('/api/claims/confirm', { claim_nos, reviewer }),
   human: (no: string, body: { decision: string; comment: string; reviewer: string }) =>
     post<{ ok: boolean; changed_status: boolean; status: string; learn_job: string | null }>(`/api/claims/${enc(no)}/human`, body),
   reset: (no: string) => post<{ ok: boolean }>(`/api/claims/${enc(no)}/reset`),

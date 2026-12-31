@@ -11,7 +11,29 @@ export const STATUS_TYPE: Record<string, 'success' | 'danger' | 'warning' | 'inf
   rejected: 'danger',
   pending_materials: 'warning',
   pending_human: 'warning',
+  pending_confirm: 'primary',
   paid: 'success',
+}
+
+/** 初审给出的建议（审核员确认后才是结论） */
+export const SUGGEST_LABEL: Record<string, string> = {
+  approve: '建议通过',
+  reject: '建议驳回',
+  request_materials: '建议退回补材料',
+  escalate: '需要你判断',
+}
+
+/** 审核员的名字，记在浏览器里 */
+export const reviewer = ref(localStorage.getItem('fa-reviewer') || '审核员')
+watch(reviewer, (v) => localStorage.setItem('fa-reviewer', v))
+
+/** 使用引导：页面第一次打开时自动显示；右上角“使用引导”可以重看 */
+export const tourNonce = ref(0)
+export function firstVisit(page: string) {
+  const k = `fa-tour-${page}`
+  if (localStorage.getItem(k)) return false
+  localStorage.setItem(k, '1')
+  return true
 }
 
 export const DECISION_LABEL: Record<string, string> = {
@@ -42,11 +64,12 @@ export const SUBTYPES = [
 ]
 
 export const STATUSES = [
-  { value: 'submitted', label: '待审核' },
+  { value: 'submitted', label: '待初审' },
+  { value: 'pending_confirm', label: '待确认' },
+  { value: 'pending_human', label: '待复核' },
   { value: 'approved', label: '已通过' },
   { value: 'rejected', label: '已驳回' },
   { value: 'pending_materials', label: '待补材料' },
-  { value: 'pending_human', label: '待人工复核' },
 ]
 
 export const CATEGORIES: Record<string, string[]> = {

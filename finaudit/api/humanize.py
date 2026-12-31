@@ -65,7 +65,7 @@ def code_title(code: str) -> str | None:
     if code in RULES:
         return RULES[code][0]
     if code.startswith("LLM_"):
-        return "AI 补充发现的问题"
+        return "补充发现的问题"
     return None
 
 
@@ -75,7 +75,7 @@ _CLAIM_REF = re.compile(r"单据 #(\d+)")
 _CJK_SPACE = re.compile(r"(?<=[\u4e00-\u9fff「」（）、，。；：])[ \t]+(?=[\u4e00-\u9fff「」（）、，。；：])")
 PHRASES = [("核验项 「", "「"), ("核实项 「", "「"), ("核验项「", "「"), ("核实项「", "「"), ("工作底稿", "审核要点"),
            ("底稿", "审核要点"), ("低置信度字段", "识别不确定的内容"), ("低置信度", "识别不确定"), ("字段置信度", "识别可靠度"), ("置信度", "识别可靠度"), ("解析字段", "识别结果"),
-           ("例外通过", "已核实通过"), ("编辑距离", "相差字符数"), ("交叉核验：", "AI 核实："),
+           ("例外通过", "已核实通过"), ("编辑距离", "相差字符数"), ("交叉核验：", "核实："),
            ("核验项", "检查项")]
 
 
@@ -113,9 +113,37 @@ def text(s: str | None, claim_no_of=None) -> str:
     return s
 
 
+# 核对项分成四组，页面上每组一个状态灯，先看哪组有问题再展开
+GROUPS = ["材料与审批手续", "票据真实有效", "费用标准与预算", "重复与其他风险"]
+_GROUP_OF = {
+    **dict.fromkeys(["T_MISSING_APPROVAL", "T_APPROVER_AUTHORITY", "T_MISSING_FOLIO", "E_ENTERTAIN_NO_APPROVAL",
+                     "E_MEETING_NO_NOTICE", "P_CONTRACT_UNSTAMPED", "P_NO_ACCEPTANCE"], GROUPS[0]),
+    **dict.fromkeys(["C_TITLE_WRONG", "C_INVOICE_INVALID", "C_OVERDUE", "C_AMOUNT_MISMATCH", "T_DATE_OUT",
+                     "T_NAME_MISMATCH"], GROUPS[1]),
+    **dict.fromkeys(["T_HOTEL_OVER", "T_TRANSPORT_CLASS", "T_ALLOWANCE_DAYS", "E_ENTERTAIN_OVER", "E_TELECOM_OVER",
+                     "C_BUDGET"], GROUPS[2]),
+}
+
+
+def llm_title(i: dict, claim_no_of=None) -> str:
+    """大模型补充发现的问题没有固定标题：取说明的第一句（最多 20 个字）。"""
+    if not i["code"].startswith("LLM_"):
+        return i["title"]
+    first = re.split(r"[，。；：,;]", text(i.get("detail") or i.get("title") or "", claim_no_of))[0].strip()
+    return (first[:20] + ("…" if len(first) > 20 else "")) or "补充发现的问题"
+
+
+def group_of(i: dict) -> str:
+    if i["code"] in _GROUP_OF:
+        return _GROUP_OF[i["code"]]
+    if i.get("source") == "experience" and i.get("action") == "request_materials":
+        return GROUPS[0]
+    return GROUPS[3]
+
+
 def item(i: dict, claim_no_of=None, kinds: dict | None = None) -> dict:
     """工作底稿中的一项 → 页面显示用。"""
-    return {**i, "title_zh": i["title"] if not i["code"].startswith("LLM_") else "AI 补充发现的问题",
+    return {**i, "title_zh": llm_title(i, claim_no_of), "group": group_of(i),
             "status_zh": STATUS_ZH.get(i["status"], i["status"]),
             "detail_zh": text(i.get("detail", ""), claim_no_of),
             "evidence": [{**e, "field_label": field_label(e["field"], (kinds or {}).get(e.get("att_no"))) if e.get("field") else None,
@@ -130,7 +158,7 @@ def worksheet(ws: dict, claim_no_of=None, kinds: dict | None = None) -> dict:
 def _names(items: list[dict], limit: int = 2) -> str:
     seen = []
     for i in items:
-        t = i["title"] if not i["code"].startswith("LLM_") else "AI 补充发现的问题"
+        t = llm_title(i)
         if t not in seen:
             seen.append(t)
     return "、".join(seen[:limit]) + (f" 等 {len(seen)} 项" if len(seen) > limit else "")
@@ -152,7 +180,7 @@ def headline(decision: str, ws: dict | None, reason: str | None = None, claim_no
     if parts:
         return "；".join(parts)
     fixed = sum(1 for i in items if i.get("highlight"))
-    return f"{len(items)} 项检查全部符合" + (f"，其中 {fixed} 项经 AI 核实" if fixed else "")
+    return f"{len(items)} 项检查全部符合" + (f"，其中 {fixed} 项经系统核实" if fixed else "")
 
 
 def _rules_summary(e: dict) -> str:
@@ -188,7 +216,7 @@ def narrate_evolve(e: dict) -> dict:
     k = e.get("kind")
     rep = e.get("replay") or {}
     if k == "consistent":
-        return {"kind": "info", "title": "复核结论与 AI 一致",
+        return {"kind": "info", "title": "复核结论与初审建议一致",
                 "text": ("触发的经验各记一次“帮对”，" if e.get("fired") else "") + "这张单据加入回放样本"}
     if k == "attributed":
         cat = e.get("category")
@@ -229,16 +257,16 @@ def narrate(e: dict, claim_no_of=None) -> dict:
         if name == "policy_done":
             return {"kind": "info", "title": "找到相关制度", "text": "、".join(e.get("clauses") or [])}
         if name == "decided":
-            return {"kind": "decision", "title": f"审核结论：{DECISION_ZH.get(e.get('decision'), e.get('decision'))}", "text": ""}
+            return {"kind": "decision", "title": f"初审建议：{DECISION_ZH.get(e.get('decision'), e.get('decision'))}", "text": ""}
         return {"kind": "stage", "title": STAGE_ZH.get(name, e.get("label", "")), "text": ""}
     if t == "tool":
         ok = res.get("ok", True)
         if name in DECISION_ZH:
             label = DECISION_ZH[name]
             if not ok:
-                return {"kind": "blocked", "title": f"AI 想“{label}”，被系统规则拦下",
-                        "text": T(res.get("error", "")) + "。AI 需要重新判断。"}
-            return {"kind": "decision", "title": f"AI 给出结论：{label}", "text": T(args.get("reason", ""))}
+                return {"kind": "blocked", "title": f"想给出“{label}”，被制度规则拦下",
+                        "text": T(res.get("error", "")) + "，重新判断。"}
+            return {"kind": "decision", "title": f"初审建议：{label}", "text": T(args.get("reason", ""))}
         if not ok:
             return {"kind": "warn", "title": f"{TOOL_ZH.get(name, name)}：未成功", "text": T(res.get("error", ""))}
         if name == "get_attachment":
@@ -264,7 +292,7 @@ def narrate(e: dict, claim_no_of=None) -> dict:
             return {"kind": "tool", "title": f"查找制度：{args.get('query', '')}", "text": f"找到 {ids}" if ids else ""}
         return {"kind": "tool", "title": TOOL_ZH.get(name, name), "text": ""}
     if t == "text":
-        return {"kind": "say", "title": "AI 的想法", "text": T(e.get("content", ""))}
+        return {"kind": "say", "title": "分析", "text": T(e.get("content", ""))}
     if t == "evolve":
         return narrate_evolve(e)
     if t == "evolve_done":

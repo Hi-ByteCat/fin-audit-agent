@@ -34,7 +34,7 @@ async function rollback(v: number) {
 }
 async function preset(kind: string) {
   const msg = kind === 'empty'
-    ? '清空经验库，从零开始。之后在报销单详情里对 AI 的结论给出复核意见，就能看到系统现场学习。'
+    ? '清空经验库，从零开始。之后在报销单详情里给出和初审建议不同的结论并写明理由，就能看到系统现场学习。'
     : '载入系统在离线评测中，从 448 张历史单据的复核里学到的经验。'
   await ElMessageBox.confirm(msg, kind === 'empty' ? '清空经验库' : '载入学到的经验库', { type: 'warning' })
   await act(() => api.preset(kind), '已完成')
@@ -57,7 +57,7 @@ const replayText = (e: Experience) => {
     </div>
 
     <div class="flow">
-      <div class="step"><span class="n">1</span><div><b>审核员纠正</b><span>AI 的结论被改，并写明理由</span></div></div>
+      <div class="step"><span class="n">1</span><div><b>审核员纠正</b><span>结论与初审建议不同，并写明理由</span></div></div>
       <div class="step"><span class="n">2</span><div><b>分析原因</b><span>看错票、制度已有规定，还是缺一条规矩</span></div></div>
       <div class="step"><span class="n">3</span><div><b>提炼经验</b><span>写成可以自动核对的检查</span></div></div>
       <div class="step"><span class="n">4</span><div><b>回放验证</b><span>在已审单据上重跑，修正这张、不弄错别的</span></div></div>
@@ -67,7 +67,7 @@ const replayText = (e: Experience) => {
 
     <el-tabs v-model="tab">
       <el-tab-pane :label="`生效中的经验（${active.length}）`" name="exp">
-        <el-empty v-if="!active.length" description="经验库是空的。去报销单详情里对 AI 的结论给出复核意见，系统就会开始学习。" />
+        <el-empty v-if="!active.length" description="经验库是空的。去报销单详情里给出与初审建议不同的结论，系统就会开始学习。" />
         <div v-for="e in active" :key="e.code" class="card exp">
           <div class="row">
             <b class="t">{{ e.title }}</b>
@@ -109,7 +109,7 @@ const replayText = (e: Experience) => {
               <div class="muted small">{{ row.history ? '历史单据' : row.at }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="AI → 审核员" width="170">
+          <el-table-column label="初审 → 审核员" width="170">
             <template #default="{ row }">
               <el-tag size="small" :type="DECISION_TYPE[row.system]">{{ DECISION_LABEL[row.system] || row.system }}</el-tag>
               →

@@ -32,8 +32,8 @@ from sqlalchemy.orm import Session
 
 from finaudit import db
 from finaudit.audit.agents import KIND_ZH, SUBTYPE_ZH
-from finaudit.audit.materials import INVOICE_KINDS, Doc, Field, d2_parser
-from finaudit.audit.pipeline import TO_STATUS, apply_decision, review_claim
+from finaudit.audit.materials import INVOICE_KINDS, Doc, Field, d2_parser, load_context
+from finaudit.audit.pipeline import TO_STATUS, apply_decision, register_invoices, review_claim
 from finaudit.llm import load_env
 from finaudit.workflow import Actor, Status, WorkflowError, transition
 
@@ -48,9 +48,10 @@ DATA = ROOT / "data"
 SOURCE_DB = DATA / "finaudit.db"
 APP_DB = Path(os.getenv("FINAUDIT_APP_DB", DATA / "app.db"))  # 测试时指向临时文件
 WEB_DIST = ROOT / "web" / "dist"
-STATUS_ZH = {"draft": "草稿", "submitted": "待审核", "in_review": "审核中", "approved": "已通过", "rejected": "已驳回",
-             "pending_materials": "待补材料", "pending_human": "待人工复核", "paid": "已付款"}
-MODE_ZH = {"agent": "AI 审核", "rules": "规则快审", "llm_only": "仅大模型"}
+STATUS_ZH = {"draft": "草稿", "submitted": "待初审", "in_review": "初审中", "approved": "已通过", "rejected": "已驳回",
+             "pending_materials": "待补材料", "pending_human": "待复核", "pending_confirm": "待确认", "paid": "已付款"}
+MODE_ZH = {"agent": "智能初审", "rules": "规则初审", "llm_only": "仅大模型"}
+AGREE = "同意初审建议"
 SUBJECT = {"travel": "差旅费", "office": "办公费", "entertain": "业务招待费", "meeting": "会议费", "telecom": "通讯费",
            "taxi": "交通费"}
 MAX_CONCURRENT = 2
@@ -211,15 +212,16 @@ def run_job(job: Job):
                 r, ctx = review_claim(s, job.claim_no, cached_parser, DATA, job.mode, agents, trace=trace,
                                       experiences=L.load(s))
             with store.lock, store.session() as s:
-                apply_decision(s, ctx, r["decision"], r["reason"], r["evidence"], actor=f"finaudit-{job.mode}")
+                apply_decision(s, ctx, r["decision"], r["reason"], r["evidence"], actor=f"finaudit-{job.mode}", confirm=True)
                 rec = db.ReviewRecord(claim_id=ctx.claim.id, mode=job.mode, decision=r["decision"], reason=r["reason"],
                                       worksheet=jsonable(r["worksheet"]), trace=jsonable(list(trace)),
                                       usage=jsonable(r["usage"]), seconds=r["seconds"])
                 s.add(rec)
                 s.commit()
                 rid = rec.id
+            status = Status.PENDING_HUMAN if r["decision"] == "escalate" else Status.PENDING_CONFIRM
             job.finish({"type": "done", "review_id": rid, "decision": r["decision"],
-                        "status": TO_STATUS[r["decision"]].value, "seconds": r["seconds"]})
+                        "status": status.value, "seconds": r["seconds"]})
         except Exception as e:  # 失败时单据状态不变（审核动作在最后一步才写入）
             job.finish({"type": "error", "message": f"{type(e).__name__}: {e}"})
 
@@ -287,7 +289,7 @@ def short(text: str, n: int = 80) -> str:
 
 def actor_zh(actor: str, actor_type: str) -> str:
     if actor.startswith("finaudit-"):
-        return f"{MODE_ZH.get(actor.removeprefix('finaudit-'), 'AI')}助手" if actor.endswith("agent") else "规则快审"
+        return MODE_ZH.get(actor.removeprefix("finaudit-"), "智能初审")
     return {"human": f"{actor}（人工）", "system": actor}.get(actor_type, actor)
 
 
@@ -299,32 +301,38 @@ def health():
 # ───────────────────────── 工作台首页 ─────────────────────────
 @app.get("/api/home")
 def home():
+    """我的待办：初审给出建议后，按“该怎么处理”分组。"""
     with store.session() as s:
         claims = [c for c in s.scalars(select(db.Claim).where(db.Claim.is_history.is_(False))) if reviewable(c)]
         by = Counter(c.status for c in claims)
         today = dt.datetime.combine(dt.date.today(), dt.time())
-        recs = s.scalars(select(db.ReviewRecord).order_by(db.ReviewRecord.id.desc())).all()
-        today_recs = [r for r in recs if r.created_at >= today]
-        dec = Counter(r.decision for r in today_recs)
-        pend = [c for c in claims if c.status == Status.PENDING_HUMAN.value][:6]
-        last = latest_reviews(s, [c.id for c in pend])
+        todo = [c for c in claims if c.status in (Status.PENDING_HUMAN.value, Status.PENDING_CONFIRM.value)]
+        last = latest_reviews(s, [c.id for c in todo])
+        depts = dict(s.execute(select(db.Employee.id, db.Department.name)
+                               .join(db.Department, db.Employee.department_id == db.Department.id)).all())
 
-        def brief(c, r=None):
+        def brief(c, r):
             e = s.get(db.Employee, c.employee_id)
             return {"claim_no": c.claim_no, "title": c.title, "subtype_label": SUBTYPE_ZH.get(c.subtype),
-                    "employee": e.name, "total": c.total_amount, "status": c.status, "status_label": STATUS_ZH.get(c.status),
-                    **({"decision": r.decision, "decision_label": H.DECISION_ZH.get(r.decision), "mode": MODE_ZH.get(r.mode),
-                        "reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of), "seconds": r.seconds,
-                        "at": str(r.created_at)[:16]} if r else {})}
+                    "employee": e.name, "department": depts.get(e.id), "total": c.total_amount,
+                    "submit_date": str(c.submit_date), "status": c.status,
+                    "decision": r.decision if r else None, "mode": MODE_ZH.get(r.mode) if r else None,
+                    "reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of) if r else "",
+                    "at": str(r.created_at)[:16] if r else ""}
 
-        recent = [brief(s.get(db.Claim, r.claim_id), r) for r in recs[:8]]
-        return {"pending": by.get("submitted", 0),
-                "pending_human": by.get("pending_human", 0), "today_reviews": len(today_recs),
-                "today_decisions": {H.DECISION_ZH[k]: v for k, v in dec.items()},
-                "avg_seconds": round(sum(r.seconds for r in today_recs) / len(today_recs), 1) if today_recs else None,
-                "human_reviews": s.scalar(select(func.count(db.HumanReview.id))),
-                "pending_human_list": [brief(c, last.get(c.id)) for c in pend], "recent": recent,
-                "llm": llm_configured()}
+        groups = {"review": [], "approve": [], "return": []}
+        for c in sorted(todo, key=lambda c: -(last[c.id].id if c.id in last else 0)):
+            r = last.get(c.id)
+            key = ("review" if c.status == Status.PENDING_HUMAN.value
+                   else "approve" if r and r.decision == "approve" else "return")
+            groups[key].append(brief(c, r))
+        today_recs = s.scalars(select(db.ReviewRecord).where(db.ReviewRecord.created_at >= today)).all()
+        return {"unreviewed": by.get(Status.SUBMITTED.value, 0), "groups": groups,
+                "today_reviews": len(today_recs),
+                "today_confirmed": s.scalar(select(func.count(db.HumanReview.id))
+                                            .where(db.HumanReview.created_at >= today)) or 0,
+                "done": sum(by.get(k, 0) for k in ("approved", "rejected", "pending_materials")),
+                "running": len(running_jobs()), "llm": llm_configured()}
 
 
 @app.get("/api/metrics")
@@ -332,7 +340,7 @@ def metrics():
     """系统效果页：离线评测结果（只读评测输出文件）。"""
     evals = []
     for tag, label in (("rules-gt", "规则引擎 + 单据真实内容（理论上限）"), ("rules-d0l", "规则引擎 + OCR 文字识别"),
-                       ("rules-d2", "规则引擎 + 视觉模型识别"), ("agent-d2-v3", "完整 AI 审核 + 视觉模型识别")):
+                       ("rules-d2", "规则引擎 + 视觉模型识别"), ("agent-d2-v3", "智能初审（规则 + 大模型）+ 视觉模型识别")):
         p = DATA / "eval" / "runs" / f"{tag}.json"
         if p.exists():
             m = json.loads(p.read_text(encoding="utf-8"))
@@ -346,7 +354,7 @@ def metrics():
 
 EVOLVE_RUNS = [  # (评测输出名, 页面上的名字, 说明)
     ("evolve-e2-rules-gt", "受控进化", "审核员的结论都正确"),
-    ("evolve-e1-agent-gt", "直接记忆（对照）", "纠正原样存进案例库，审核时检索相似案例给 AI 参考"),
+    ("evolve-e1-agent-gt", "直接记忆（对照）", "纠正原样存进案例库，审核时检索相似案例给大模型参考"),
     ("evolve-e2-noise10", "受控进化，审核员 10% 判错", "应通过的单据有 10% 被审核员按个人要求退回"),
     ("evolve-e2-noise10-nogate", "去掉回放验证", "同样 10% 判错；候选经验只要对触发它的单据成立就生效"),
     ("evolve-e2-noise10-nogate-noretire", "去掉回放验证和自动下线", "同样 10% 判错；错的经验一直留着"),
@@ -485,19 +493,41 @@ def start_review(claim_no: str, body: ReviewIn):
     with store.session() as s:
         c = claim_or_404(s, claim_no)
         if c.status != Status.SUBMITTED.value:
-            raise HTTPException(409, f"单据当前状态为“{STATUS_ZH.get(c.status)}”，只有待审核的单据可以发起审核")
+            raise HTTPException(409, f"单据当前状态为“{STATUS_ZH.get(c.status)}”，只有待初审的单据可以发起初审")
         if not reviewable(c):
             raise HTTPException(409, "单据附件还没有识别结果")
     if body.mode == "agent" and not llm_configured():
-        raise HTTPException(409, "未配置大模型（.env 中的 LLM_API_KEY），只能使用“规则快审”")
+        raise HTTPException(409, "未配置大模型（.env 中的 LLM_API_KEY），只能使用“规则初审”")
     if claim_no in running_jobs():
-        raise HTTPException(409, "这张单据正在审核中")
-    job = Job(claim_no, body.mode)
+        raise HTTPException(409, "这张单据正在初审")
+    return {"job_id": start_job(claim_no, body.mode)}
+
+
+def start_job(claim_no: str, mode: str) -> str:
+    job = Job(claim_no, mode)
     JOBS[job.id] = job
     for old in [k for k, j in JOBS.items() if j.done and time.time() - j.created > 3600]:
         JOBS.pop(old, None)
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
-    return {"job_id": job.id}
+    return job.id
+
+
+class QueueIn(BaseModel):
+    mode: str = PField("agent", pattern="^(agent|rules)$")
+    n: int = PField(10, ge=1, le=50)
+
+
+@app.post("/api/review-queue")
+def review_queue(body: QueueIn):
+    """演示环境：给最早提交、还没初审的 n 张单据发起初审（正式环境提交后自动初审）。"""
+    if body.mode == "agent" and not llm_configured():
+        raise HTTPException(409, "未配置大模型，只能使用“规则初审”")
+    run = running_jobs()
+    with store.session() as s:
+        cs = s.scalars(select(db.Claim).where(db.Claim.is_history.is_(False), db.Claim.status == Status.SUBMITTED.value)
+                       .order_by(db.Claim.submit_date, db.Claim.id)).all()
+        nos = [c.claim_no for c in cs if reviewable(c) and c.claim_no not in run][:body.n]
+    return {"jobs": {no: start_job(no, body.mode) for no in nos}}
 
 
 @app.get("/api/jobs/{job_id}/events")
@@ -529,29 +559,44 @@ def job_events(job_id: str):
 
 class HumanIn(BaseModel):
     decision: str = PField(..., pattern="^(approve|reject|request_materials)$")
-    comment: str = PField(..., min_length=2, max_length=1000)
+    comment: str = PField("", max_length=1000)
     reviewer: str = PField("审核员", min_length=1, max_length=32)
 
 
 @app.post("/api/claims/{claim_no}/human")
 def human_review(claim_no: str, body: HumanIn):
-    """待人工复核的单据：人工给出结论（经状态机）。已有 AI 结论的单据：记录复核意见（不改变状态）。"""
+    """审核员下结论：待确认、待复核的单据按结论流转（经状态机）；已有结论的单据只记录意见，状态不变。
+
+    同意初审建议时可以不写理由；结论与建议不同时必须写理由，系统从中学习。
+    """
     with store.lock, store.session() as s:
         c = claim_or_404(s, claim_no)
         last = latest_reviews(s, [c.id]).get(c.id)
-        changed = c.status == Status.PENDING_HUMAN.value
-        if not changed and (last is None or c.status not in (Status.APPROVED.value, Status.REJECTED.value,
-                                                             Status.PENDING_MATERIALS.value)):
-            raise HTTPException(409, "只有待人工复核的单据，或已由 AI 给出结论的单据，可以提交人工意见")
+        cur = c.status
+        changed = cur in (Status.PENDING_HUMAN.value, Status.PENDING_CONFIRM.value)
+        if not changed and (last is None or cur not in (Status.APPROVED.value, Status.REJECTED.value,
+                                                        Status.PENDING_MATERIALS.value)):
+            raise HTTPException(409, "只有待确认、待复核的单据，或已有结论的单据，可以提交意见")
+        comment = body.comment.strip()
+        if not comment:
+            if cur == Status.PENDING_CONFIRM.value and last and last.decision == body.decision:
+                comment = AGREE
+            else:
+                raise HTTPException(422, "请写明理由：你的结论与初审建议不同时，系统会从理由中学习"
+                                    if last and last.decision != "escalate" else "请写明判断依据")
+        elif len(comment) < 2:
+            raise HTTPException(422, "理由太短")
         if changed:
             try:
                 transition(s, claim_no, TO_STATUS[body.decision], actor=body.reviewer, actor_type=Actor.HUMAN,
-                           reason=body.comment, expected_from=Status.PENDING_HUMAN)
+                           reason=comment, expected_from=cur)
             except WorkflowError as e:
                 raise HTTPException(409, str(e))
+            if body.decision == "approve":
+                register_invoices(s, load_context(s, claim_no, cached_parser, DATA))
         s.add(db.HumanReview(claim_id=c.id, review_id=last.id if last else None,
                              agent_decision=last.decision if last else None, human_decision=body.decision,
-                             comment=body.comment, reviewer=body.reviewer, changed_status=changed))
+                             comment=comment, reviewer=body.reviewer, changed_status=changed))
         s.commit()
         status = s.get(db.Claim, c.id).status
         result = {"decision": last.decision, "reason": last.reason, "worksheet": last.worksheet} if last else None
@@ -559,9 +604,32 @@ def human_review(claim_no: str, body: HumanIn):
     if result is not None and (llm_configured() or result["decision"] == body.decision):
         job = Job(claim_no, "evolve")
         JOBS[job.id] = job
-        threading.Thread(target=run_evolve, args=(job, result, body.decision, body.comment), daemon=True).start()
+        threading.Thread(target=run_evolve, args=(job, result, body.decision, comment), daemon=True).start()
         job_id = job.id
     return {"ok": True, "changed_status": changed, "status": status, "learn_job": job_id}
+
+
+class ConfirmIn(BaseModel):
+    claim_nos: list[str] = PField(..., min_length=1, max_length=100)
+    reviewer: str = PField("审核员", min_length=1, max_length=32)
+
+
+@app.post("/api/claims/confirm")
+def confirm_batch(body: ConfirmIn):
+    """批量确认：按初审建议处理勾选的待确认单据。"""
+    done = []
+    for no in dict.fromkeys(body.claim_nos):
+        with store.session() as s:
+            c = s.scalar(select(db.Claim).where(db.Claim.claim_no == no))
+            r = latest_reviews(s, [c.id]).get(c.id) if c and c.status == Status.PENDING_CONFIRM.value else None
+        if r is None or r.decision == "escalate":
+            continue
+        try:
+            human_review(no, HumanIn(decision=r.decision, reviewer=body.reviewer))
+            done.append(no)
+        except HTTPException:
+            pass
+    return {"ok": True, "confirmed": done}
 
 
 @app.post("/api/claims/{claim_no}/reset")
@@ -573,10 +641,11 @@ def reset_claim(claim_no: str):
         c = claim_or_404(s, claim_no)
         if c.status == Status.SUBMITTED.value:
             return {"ok": True, "status": c.status}
+        old = c.status
         s.execute(update(db.Claim).where(db.Claim.id == c.id)
                   .values(status=Status.SUBMITTED.value, version=db.Claim.version + 1))
         s.query(db.ReimbursedInvoice).filter(db.ReimbursedInvoice.claim_id == c.id).delete()
-        s.add(db.AuditLog(claim_id=c.id, from_status=c.status, to_status=Status.SUBMITTED.value, actor="演示重置",
+        s.add(db.AuditLog(claim_id=c.id, from_status=old, to_status=Status.SUBMITTED.value, actor="演示重置",
                           actor_type=Actor.SYSTEM.value, reason="演示环境：恢复为待审核"))
         s.commit()
         return {"ok": True, "status": Status.SUBMITTED.value}

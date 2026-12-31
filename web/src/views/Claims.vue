@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { api, type ClaimRow } from '../api'
-import { DECISION_LABEL, STATUSES, STATUS_TYPE, SUBTYPES, money } from '../utils'
+import { SUGGEST_LABEL, STATUSES, STATUS_TYPE, SUBTYPES, money } from '../utils'
 
 const route = useRoute()
 const router = useRouter()
@@ -50,16 +50,16 @@ async function batch(mode: string) {
   for (const r of canBatch.value) {
     try { await api.review(r.claim_no, mode); n++ } catch (e) { ElMessage.error(`${r.claim_no}：${(e as Error).message}`) }
   }
-  ElMessage.success(`已提交 ${n} 张单据审核，完成后状态会自动更新`)
+  ElMessage.success(`已开始初审 ${n} 张，完成后状态会自动更新`)
   load(true)
 }
-const title = computed(() => (f.status === 'pending_human' ? '人工复核' : '报销单'))
+const title = computed(() => '报销单')
 </script>
 
 <template>
   <div class="page">
     <h1 class="page-title">{{ title }}</h1>
-    <div v-if="f.status === 'pending_human'" class="card hint">这些单据 AI 拿不准（例如票据看不清、关键信息无法核实），需要你打开单据看原票后给出结论。</div>
+    <div v-if="f.status === 'pending_human'" class="card hint">这些单据系统拿不准（例如票据看不清、关键信息无法核实），需要你打开单据看原票后给出结论。</div>
     <div class="card">
       <div class="row" style="margin-bottom: 12px">
         <el-select v-model="f.status" placeholder="全部状态" clearable style="width: 140px" @change="apply()">
@@ -71,11 +71,11 @@ const title = computed(() => (f.status === 'pending_human' ? '人工复核' : '�
         <el-input v-model="f.q" placeholder="单号、事由或报销人" clearable style="width: 240px" @change="apply()" />
         <span class="spacer" />
         <template v-if="canBatch.length">
-          <span class="muted">已选 {{ canBatch.length }} 张待审核</span>
-          <el-button type="primary" size="small" @click="batch('agent')">交给 AI 审核</el-button>
-          <el-button size="small" @click="batch('rules')">规则快审</el-button>
+          <span class="muted">已选 {{ canBatch.length }} 张待初审</span>
+          <el-button type="primary" size="small" @click="batch('agent')">智能初审</el-button>
+          <el-button size="small" @click="batch('rules')">规则初审</el-button>
         </template>
-        <span v-else class="muted">共 {{ total }} 张{{ f.status === 'submitted' || !f.status ? '，勾选待审核的单据可以批量审核' : '' }}</span>
+        <span v-else class="muted">共 {{ total }} 张{{ f.status === 'submitted' || !f.status ? '，勾选待初审的单据可以批量初审' : '' }}</span>
       </div>
       <el-table :data="rows" v-loading="loading" row-class-name="clickable" @selection-change="(v: ClaimRow[]) => (selected = v)"
                 @row-click="(r: ClaimRow, col: any) => col?.type !== 'selection' && router.push(`/claims/${r.claim_no}`)">
@@ -90,15 +90,15 @@ const title = computed(() => (f.status === 'pending_human' ? '人工复核' : '�
         <el-table-column prop="submit_date" label="提交日期" width="105" />
         <el-table-column label="状态" width="110">
           <template #default="{ row }">
-            <el-tag v-if="row.running" type="primary" size="small">审核中…</el-tag>
+            <el-tag v-if="row.running" type="primary" size="small">初审中…</el-tag>
             <el-tag v-else :type="STATUS_TYPE[row.status]" size="small">{{ row.status_label }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="审核意见" min-width="260">
+        <el-table-column label="初审建议" min-width="260">
           <template #default="{ row }">
             <template v-if="row.last_decision">
               <div class="reason" :class="`d-${row.last_decision}`">{{ row.last_reason }}</div>
-              <div class="muted small">{{ row.last_mode }}：{{ DECISION_LABEL[row.last_decision] }}</div>
+              <div class="muted small">{{ row.last_mode }}：{{ SUGGEST_LABEL[row.last_decision] }}</div>
             </template>
             <span v-else class="muted">—</span>
           </template>

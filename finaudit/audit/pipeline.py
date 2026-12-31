@@ -32,18 +32,30 @@ def parse_notes(ctx: ClaimContext, ws: Worksheet):
             ws.notes.append(f"{d.att_no}（{d.kind}）低置信度字段：{'、'.join(low)}")
 
 
-def apply_decision(session: Session, ctx: ClaimContext, decision: str, reason: str, evidence: list, actor: str):
-    """执行审核动作：submitted → in_review → 结论。通过时登记票号，防止以后重复报销。"""
+def register_invoices(session: Session, ctx: ClaimContext):
+    """单据通过后登记票号，防止以后重复报销。"""
+    for d in ctx.docs:
+        no_ = d.text("invoice_no")
+        if d.kind in INVOICE_KINDS and no_ and not session.scalar(
+                select(db.ReimbursedInvoice).where(db.ReimbursedInvoice.invoice_no == no_)):
+            session.add(db.ReimbursedInvoice(invoice_no=no_, claim_id=ctx.claim.id))
+    session.flush()
+
+
+def apply_decision(session: Session, ctx: ClaimContext, decision: str, reason: str, evidence: list, actor: str,
+                   confirm: bool = False):
+    """执行审核动作：submitted → in_review → 结论。
+
+    confirm=True（工作台）：初审只给建议，单据停在“待确认”，由审核员确认后才流转；拿不准的仍转人工复核。
+    confirm=False（离线评测）：直接按结论流转，通过时登记票号。
+    """
     no = ctx.claim.claim_no
     transition(session, no, Status.IN_REVIEW, actor=actor, actor_type=Actor.AGENT, expected_from=Status.SUBMITTED)
-    transition(session, no, TO_STATUS[decision], actor=actor, actor_type=Actor.AGENT, reason=reason,
+    to = Status.PENDING_CONFIRM if confirm and decision != ESCALATE else TO_STATUS[decision]
+    transition(session, no, to, actor=actor, actor_type=Actor.AGENT, reason=reason,
                evidence=evidence or None, expected_from=Status.IN_REVIEW)
-    if decision == APPROVE:
-        for d in ctx.docs:
-            no_ = d.text("invoice_no")
-            if d.kind in INVOICE_KINDS and no_ and not session.scalar(
-                    select(db.ReimbursedInvoice).where(db.ReimbursedInvoice.invoice_no == no_)):
-                session.add(db.ReimbursedInvoice(invoice_no=no_, claim_id=ctx.claim.id))
+    if to == Status.APPROVED:
+        register_invoices(session, ctx)
     session.flush()
 
 

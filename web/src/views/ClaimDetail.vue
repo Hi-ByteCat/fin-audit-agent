@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, watchJob, type ClaimDetail, type Evidence, type TraceEvent } from '../api'
 import AttachmentViewer from '../components/AttachmentViewer.vue'
 import TraceTimeline from '../components/TraceTimeline.vue'
 import WorksheetPanel from '../components/WorksheetPanel.vue'
-import { DECISION_LABEL, DECISION_TYPE, STATUS_TYPE, money, shortTime, tech } from '../utils'
+import { DECISION_LABEL, DECISION_TYPE, STATUS_TYPE, SUGGEST_LABEL, firstVisit, money, reviewer, shortTime, tech, tourNonce } from '../utils'
 
 const props = defineProps<{ no: string }>()
 const route = useRoute()
@@ -18,7 +18,7 @@ const hl = ref<string[]>([])
 const showAll = ref(false)
 const live = ref<TraceEvent[]>([])
 const running = ref(false)
-const tab = ref('points')
+const tab = ref('trace')
 const reviewIdx = ref(0)
 let stop: (() => void) | null = null
 
@@ -42,12 +42,9 @@ function follow(jobId: string) {
     live.value.push(ev)
     if (ev.type === 'done' || ev.type === 'error') {
       running.value = false
-      if (ev.type === 'error') ElMessage.error(`审核失败：${ev.message}`)
+      if (ev.type === 'error') ElMessage.error(`初审失败：${ev.message}`)
       await load()
-      if (ev.type === 'done') {
-        tab.value = 'points'
-        live.value = []
-      }
+      if (ev.type === 'done') live.value = []
     }
   })
 }
@@ -56,6 +53,7 @@ onMounted(async () => {
   await load()
   if (c.value?.running_job) follow(c.value.running_job)
   else if (route.query.start && c.value?.status === 'submitted' && !c.value.reviews.length) startReview(String(route.query.start))
+  if (c.value?.reviews.length && firstVisit('detail')) tour.value = true
 })
 onBeforeUnmount(() => stop?.())
 
@@ -70,7 +68,7 @@ async function startReview(mode: string) {
 }
 
 async function resetClaim() {
-  await ElMessageBox.confirm('把这张单据恢复为“待审核”，以便重新演示（审核记录保留）。', '重置单据', { type: 'warning' })
+  await ElMessageBox.confirm('把这张单据恢复为“待初审”，以便重新演示（初审和复核记录保留）。', '重置单据', { type: 'warning' })
   await api.reset(props.no)
   await load()
 }
@@ -87,25 +85,36 @@ function pickField(name: string) {
   hl.value = hl.value.includes(name) ? [] : [name]
 }
 
-// 人工复核
-const human = reactive({ decision: 'approve', comment: '', reviewer: '审核员' })
-const humanBusy = ref(false)
-const pendingHuman = computed(() => c.value?.status === 'pending_human')
-const canComment = computed(() => !!c.value && (pendingHuman.value || (!!review.value && ['approved', 'rejected', 'pending_materials'].includes(c.value.status))))
+// 审核员下结论：待确认 / 待复核的单据按结论流转；已有结论的单据只记录意见
+const toDecide = computed(() => !!c.value && ['pending_confirm', 'pending_human'].includes(c.value.status))
+const finalDone = computed(() => !!c.value && !!review.value && ['approved', 'rejected', 'pending_materials'].includes(c.value.status))
+const suggestion = computed(() => (c.value?.status === 'pending_human' ? 'escalate' : review.value?.decision))
+const dlg = reactive({ open: false, decision: 'approve', comment: '', busy: false })
+function decide(decision: string) {
+  Object.assign(dlg, { open: true, decision, comment: '' })
+}
+const agrees = computed(() => c.value?.status === 'pending_confirm' && dlg.decision === suggestion.value)
+const dlgHint = computed(() => {
+  if (!toDecide.value) return '单据状态不变，你的意见会记录下来；与初审建议不同时，系统会从中学习。'
+  if (agrees.value) return '与初审建议一致，可以不写理由。'
+  if (suggestion.value === 'escalate') return '请写明判断依据，例如：看过原票，乙方盖章清楚，同意通过。'
+  return '你的结论与初审建议不同，请写明理由。系统会分析原因，必要时总结成一条经验，验证后用于以后的初审。'
+})
 async function submitHuman() {
-  humanBusy.value = true
+  dlg.busy = true
   try {
-    const r = await api.human(props.no, { ...human })
-    ElMessage.success(r.changed_status ? '已提交复核结论' : '已记录你的意见（单据状态不变）')
-    human.comment = ''
+    const r = await api.human(props.no, { decision: dlg.decision, comment: dlg.comment, reviewer: reviewer.value })
+    ElMessage.success(r.changed_status ? `已${DECISION_LABEL[dlg.decision]}` : '已记录你的意见（单据状态不变）')
+    dlg.open = false
     await load()
     if (r.learn_job) followLearn(r.learn_job)
   } catch (e) {
     ElMessage.error((e as Error).message)
   } finally {
-    humanBusy.value = false
+    dlg.busy = false
   }
 }
+const lastHuman = computed(() => c.value?.human_reviews[0])
 
 // 复核之后系统从这次复核中学习：实时显示分析原因、提炼经验、回放验证的过程
 const learnEvents = ref<TraceEvent[]>([])
@@ -124,7 +133,7 @@ function followLearn(jobId: string) {
 }
 onBeforeUnmount(() => stopLearn?.())
 
-// 审核意见卡片上的重点：需要看原票的字段（去重），完整说明默认收起
+// 需要看原票的字段（去重）；初审的完整说明默认收起
 const showFull = ref(false)
 const lookAt = computed(() => {
   const seen = new Set<string>()
@@ -141,23 +150,65 @@ const lookAt = computed(() => {
 
 const trip = computed(() => c.value?.trip as Record<string, unknown> | null)
 const sumLines = computed(() => c.value?.lines.reduce((s, l) => s + l.amount, 0) || 0)
-const VERDICT_HINT: Record<string, string> = {
-  approve: '各项检查均符合制度',
-  reject: '存在不符合制度、不能报销的问题',
-  request_materials: '材料不全，补齐后可以重新提交',
-  escalate: 'AI 无法确认，需要你看原票后决定',
-}
-</script>
+const BTN: Record<string, 'success' | 'warning' | 'danger'> = { approve: 'success', request_materials: 'warning', reject: 'danger' }
 
+// 使用引导
+const tour = ref(false)
+watch(tourNonce, () => (tour.value = true))
+</script>
 <template>
   <div class="page" v-loading="loading">
     <template v-if="c">
-      <div class="row" style="margin-bottom: 14px">
+      <div class="row" style="margin-bottom: 12px">
         <el-button text @click="router.back()">← 返回</el-button>
         <h1 class="page-title" style="margin: 0">{{ c.title }}</h1>
         <el-tag :type="STATUS_TYPE[c.status]">{{ c.status_label }}</el-tag>
         <span class="spacer" />
         <span class="mono muted">{{ c.claim_no }}</span>
+      </div>
+
+      <!-- 操作栏：初审建议 + 审核员的处理按钮 -->
+      <div id="t-bar" class="card bar" :class="`b-${running ? 'run' : toDecide ? suggestion : finalDone ? 'done' : 'new'}`">
+        <template v-if="running">
+          <b>正在初审…</b><span class="muted">下方实时显示每一步，通常需要 10–15 秒</span>
+        </template>
+        <template v-else-if="c.status === 'submitted'">
+          <div class="b-main">
+            <div class="b-title">这张单据还没有初审</div>
+            <div class="muted small">智能初审会逐项核对制度、查验发票，并给出处理建议；规则初审只按制度核对，不调用大模型</div>
+          </div>
+          <el-button type="primary" :disabled="!c.reviewable" @click="startReview('agent')">开始智能初审</el-button>
+          <el-button :disabled="!c.reviewable" @click="startReview('rules')">规则初审</el-button>
+        </template>
+        <template v-else-if="toDecide && review">
+          <div class="b-main">
+            <div class="row" style="gap: 8px">
+              <span class="b-label">初审建议</span>
+              <el-tag :type="suggestion === 'escalate' ? 'warning' : DECISION_TYPE[suggestion!]" effect="dark">{{ SUGGEST_LABEL[suggestion!] }}</el-tag>
+              <span class="muted small">{{ review.mode_zh }} · {{ shortTime(review.created_at) }}</span>
+            </div>
+            <div class="b-title">{{ review.headline }}</div>
+          </div>
+          <div id="t-actions" class="b-actions">
+            <span class="muted small">你的结论：</span>
+            <el-button v-for="k in ['approve', 'request_materials', 'reject']" :key="k" :type="BTN[k]"
+                       :plain="k !== suggestion" @click="decide(k)">{{ DECISION_LABEL[k] }}</el-button>
+          </div>
+        </template>
+        <template v-else-if="review">
+          <div class="b-main">
+            <div class="row" style="gap: 8px">
+              <span class="b-label">结论</span>
+              <el-tag :type="STATUS_TYPE[c.status]" effect="dark">{{ c.status_label }}</el-tag>
+              <span v-if="lastHuman" class="muted small">由 {{ lastHuman.reviewer }} 确认 · {{ shortTime(lastHuman.at) }}
+                <template v-if="lastHuman.agent_decision && lastHuman.agent_decision !== lastHuman.human_decision">（初审建议为“{{ DECISION_LABEL[lastHuman.agent_decision] }}”）</template>
+              </span>
+            </div>
+            <div class="b-title">{{ lastHuman && lastHuman.comment !== '同意初审建议' ? lastHuman.comment : review.headline }}</div>
+          </div>
+          <el-button size="small" @click="decide(c.status === 'approved' ? 'reject' : 'approve')">补充意见</el-button>
+          <el-button size="small" text @click="resetClaim">重置为待初审</el-button>
+        </template>
       </div>
 
       <div class="layout">
@@ -214,54 +265,41 @@ const VERDICT_HINT: Record<string, string> = {
           </div>
         </div>
 
-        <!-- 右：审核 -->
+        <!-- 右：核对结果 -->
         <div class="right">
-          <div class="card">
-            <template v-if="c.status === 'submitted' && !running">
-              <div class="card-title">这张单据还没有审核</div>
-              <div class="row">
-                <el-button type="primary" :disabled="!c.reviewable" @click="startReview('agent')">交给 AI 审核</el-button>
-                <el-button :disabled="!c.reviewable" @click="startReview('rules')">规则快审</el-button>
-                <span class="muted small">规则快审只按制度逐项核对，不调用大模型；遇到看不清的票据会直接转人工</span>
-              </div>
-            </template>
-            <div v-else-if="running" class="row"><b>AI 正在审核…</b><span class="muted small">可以在下方看到每一步</span></div>
-
-            <div v-if="review && !running" class="verdict" :class="`d-${review.decision}`">
-              <div class="row">
-                <span class="v-label">审核意见</span>
-                <el-tag :type="DECISION_TYPE[review.decision]" effect="dark" size="large">{{ DECISION_LABEL[review.decision] }}</el-tag>
-                <span class="muted small">{{ VERDICT_HINT[review.decision] }}</span>
-                <span class="spacer" />
-                <el-select v-if="c.reviews.length > 1" v-model="reviewIdx" size="small" style="width: 150px">
-                  <el-option v-for="(r, i) in c.reviews" :key="r.id" :value="i" :label="`第 ${c.reviews.length - i} 次 · ${r.mode_zh}`" />
-                </el-select>
-              </div>
-              <div class="headline">{{ review.headline }}</div>
-              <div v-if="lookAt.length" class="look">
-                <span class="muted">{{ pendingHuman ? '请重点看原票上的' : '涉及原票上的' }}</span>
-                <el-button v-for="(e, k) in lookAt" :key="k" size="small" plain type="primary" @click="locate(e)">{{ e.field_label }}</el-button>
-              </div>
-              <div class="full-toggle">
-                <el-button text size="small" type="info" @click="showFull = !showFull">{{ showFull ? '收起' : '展开' }} AI 的完整说明 {{ showFull ? '▴' : '▾' }}</el-button>
-              </div>
-              <div v-if="showFull || tech" class="reason">{{ tech ? review.reason : review.reason_zh }}</div>
-              <div class="row meta">
-                <span class="muted small">{{ review.mode_zh }} · 用时 {{ review.seconds.toFixed(1) }} 秒 · {{ shortTime(review.created_at) }}
-                  <template v-if="tech && review.llm_calls"> · 调用大模型 {{ review.llm_calls }} 次，{{ (review.tokens / 1000).toFixed(1) }}k token</template></span>
-                <span class="spacer" />
-                <el-button v-if="c.status !== 'submitted'" size="small" text @click="resetClaim">重置为待审核</el-button>
-              </div>
+          <div v-if="!review && !running" class="card placeholder">
+            <div class="card-title">初审后会看到什么</div>
+            <div class="ph-row"><span class="dot" />材料与审批手续<span class="muted">审批单、水单、签到表等附件是否齐全，审批人有没有权限</span></div>
+            <div class="ph-row"><span class="dot" />票据真实有效<span class="muted">抬头、查验结果、开票日期、实名是否对得上</span></div>
+            <div class="ph-row"><span class="dot" />费用标准与预算<span class="muted">住宿、交通、招待是否超标，预算是否够用</span></div>
+            <div class="ph-row"><span class="dot" />重复与其他风险<span class="muted">是否重复报销，以及审核员教给系统的经验</span></div>
+            <div class="muted small" style="margin-top: 10px">每组一个状态灯：绿色符合，黄色待确认，红色不符合。点“看原票”会在左边的票据图上标出位置。</div>
+          </div>
+          <div v-if="review && !running" id="t-checks" class="card">
+            <div class="card-title">核对结果
+              <span class="spacer" />
+              <el-select v-if="c.reviews.length > 1" v-model="reviewIdx" size="small" style="width: 160px">
+                <el-option v-for="(r, i) in c.reviews" :key="r.id" :value="i" :label="`第 ${c.reviews.length - i} 次 · ${r.mode_zh}`" />
+              </el-select>
             </div>
+            <div v-if="lookAt.length" class="look">
+              <span class="muted">{{ toDecide ? '请重点看原票上的' : '涉及原票上的' }}</span>
+              <el-button v-for="(e, k) in lookAt" :key="k" size="small" plain type="primary" @click="locate(e)">{{ e.field_label }}</el-button>
+            </div>
+            <WorksheetPanel :key="review.id" :ws="review.worksheet" @locate="locate" />
+            <div class="full">
+              <el-button text size="small" type="info" @click="showFull = !showFull">{{ showFull ? '收起' : '查看' }}初审的完整说明 {{ showFull ? '▴' : '▾' }}</el-button>
+              <span class="spacer" />
+              <span class="muted small">{{ review.mode_zh }} · 用时 {{ review.seconds.toFixed(1) }} 秒
+                <template v-if="tech && review.llm_calls"> · 调用大模型 {{ review.llm_calls }} 次，{{ (review.tokens / 1000).toFixed(1) }}k token</template></span>
+            </div>
+            <div v-if="showFull || tech" class="reason">{{ tech ? review.reason : review.reason_zh }}</div>
           </div>
 
           <div v-if="review || running" class="card">
             <el-tabs v-model="tab">
-              <el-tab-pane label="审核要点" name="points" :disabled="running">
-                <WorksheetPanel v-if="review" :ws="review.worksheet" @locate="locate" />
-              </el-tab-pane>
-              <el-tab-pane label="AI 审核过程" name="trace">
-                <TraceTimeline :events="running ? live : review?.trace || []" :running="running" />
+              <el-tab-pane label="初审过程" name="trace">
+                <TraceTimeline :events="running ? live : review?.trace || []" :running="running" running-text="正在初审…" />
               </el-tab-pane>
               <el-tab-pane label="依据的制度" name="policy" :disabled="running">
                 <template v-if="review">
@@ -269,44 +307,15 @@ const VERDICT_HINT: Record<string, string> = {
                     <el-tag size="small">{{ k }}</el-tag>
                     <div class="clause-text">{{ t }}</div>
                   </div>
-                  <el-empty v-if="!Object.keys(review.worksheet.policies).length" :image-size="50" description="规则快审不查找制度原文，各项依据见“审核要点”" />
+                  <el-empty v-if="!Object.keys(review.worksheet.policies).length" :image-size="50" description="规则初审不查找制度原文，各项依据见“核对结果”" />
                 </template>
               </el-tab-pane>
             </el-tabs>
           </div>
 
-          <div v-if="canComment" class="card" :class="{ urgent: pendingHuman }">
-            <div class="card-title">{{ pendingHuman ? '请你复核' : '复核意见' }}
-              <span class="muted" style="font-weight: 400; font-size: 12px">{{ pendingHuman ? '看过原票后给出结论，单据会按你的结论流转' : '对 AI 的结论有不同看法时填写，单据状态不变' }}</span>
-            </div>
-            <el-form label-width="60px">
-              <el-form-item label="结论">
-                <el-radio-group v-model="human.decision">
-                  <el-radio value="approve">通过</el-radio>
-                  <el-radio value="reject">驳回</el-radio>
-                  <el-radio value="request_materials">退回补充材料</el-radio>
-                </el-radio-group>
-              </el-form-item>
-              <el-form-item label="说明">
-                <el-input v-model="human.comment" type="textarea" :rows="3" maxlength="1000" show-word-limit
-                          :placeholder="pendingHuman ? '写明判断依据，例如：乙方未盖章，退回补盖章合同' : '例如：同意驳回 / 应为退回补材料，因为……'" />
-              </el-form-item>
-              <el-form-item label="复核人">
-                <el-input v-model="human.reviewer" style="width: 160px" />
-                <span class="spacer" />
-                <el-button type="primary" :loading="humanBusy" :disabled="human.comment.trim().length < 2" @click="submitHuman">提交</el-button>
-              </el-form-item>
-            </el-form>
-            <div v-for="(h, i) in c.human_reviews" :key="i" class="hr">
-              <el-tag size="small" :type="DECISION_TYPE[h.human_decision]">{{ DECISION_LABEL[h.human_decision] }}</el-tag>
-              <span>{{ h.comment }}</span>
-              <span class="muted small">— {{ h.reviewer }}，{{ shortTime(h.at) }}<template v-if="h.agent_decision">（AI 意见：{{ DECISION_LABEL[h.agent_decision] }}）</template></span>
-            </div>
-          </div>
-
           <div v-if="learnEvents.length || learning" class="card learn">
             <div class="card-title">从这次复核中学习
-              <span class="muted" style="font-weight: 400; font-size: 12px">结论被纠正时，系统分析原因，必要时提炼一条经验，经回放验证后才生效</span>
+              <span class="muted" style="font-weight: 400; font-size: 12px">结论与初审建议不同时，系统分析原因，必要时总结一条经验，验证后才生效</span>
               <span class="spacer" />
               <router-link to="/experiences" class="small">去经验库看看 →</router-link>
             </div>
@@ -319,12 +328,48 @@ const VERDICT_HINT: Record<string, string> = {
               <el-timeline-item v-for="(l, i) in c.audit_logs" :key="i" :timestamp="shortTime(l.at)" placement="top" size="small">
                 <span>{{ l.from_label }} → <b>{{ l.to_label }}</b></span>
                 <span class="muted small"> · {{ l.actor_zh }}</span>
+                <div v-if="l.actor_type === 'human' && l.reason" class="muted small">{{ l.reason }}</div>
               </el-timeline-item>
             </el-timeline>
+            <div v-for="(h, i) in c.human_reviews.filter((x) => !x.changed_status)" :key="i" class="hr">
+              <el-tag size="small" :type="DECISION_TYPE[h.human_decision]">{{ DECISION_LABEL[h.human_decision] }}</el-tag>
+              <span>{{ h.comment }}</span>
+              <span class="muted small">— {{ h.reviewer }} 的补充意见，{{ shortTime(h.at) }}</span>
+            </div>
           </div>
         </div>
       </div>
     </template>
+
+    <el-dialog v-model="dlg.open" :title="toDecide ? '确认结论' : '补充意见'" width="520px" append-to-body>
+      <el-form label-width="64px">
+        <el-form-item label="结论">
+          <el-radio-group v-model="dlg.decision">
+            <el-radio v-for="k in ['approve', 'request_materials', 'reject']" :key="k" :value="k">
+              {{ DECISION_LABEL[k] }}<span v-if="toDecide && k === suggestion" class="muted">（建议）</span>
+            </el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="理由">
+          <el-input v-model="dlg.comment" type="textarea" :rows="3" maxlength="1000"
+                    :placeholder="agrees ? '选填' : '例如：酒店和出差目的地不在一个城市，驳回'" />
+          <div class="muted small dlg-hint">{{ dlgHint }}</div>
+        </el-form-item>
+        <el-form-item label="复核人"><el-input v-model="reviewer" style="width: 160px" /></el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dlg.open = false">取消</el-button>
+        <el-button :type="BTN[dlg.decision]" :loading="dlg.busy" :disabled="!agrees && dlg.comment.trim().length < 2" @click="submitHuman">
+          确认{{ DECISION_LABEL[dlg.decision] }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <el-tour v-model="tour" :z-index="3000">
+      <el-tour-step target="#t-bar" title="初审建议和你的结论" description="上面一句话说明初审发现了什么。确认无误就点对应的按钮；和建议不同时写上理由，系统会从中学习。" placement="bottom" />
+      <el-tour-step target="#t-checks" title="核对结果" description="分成四组，红灯是不符合，黄灯是待确认。点开看具体哪一项、依据哪条制度。" placement="left" />
+      <el-tour-step target=".att-card" title="看原票" description="点“看原票”或上方的字段按钮，会切换到对应票据并在图上标出位置。" placement="right" />
+    </el-tour>
   </div>
 </template>
 
@@ -339,20 +384,28 @@ const VERDICT_HINT: Record<string, string> = {
 .field:hover { background: #f5f7fa; }
 .field.on { background: #fef0f0; }
 .field .val { font-weight: 500; word-break: break-all; }
-.verdict { border-radius: 8px; padding: 12px 14px; background: #f5f7fa; }
-.verdict.d-approve { background: #f0f9eb; }
-.verdict.d-reject { background: #fef0f0; }
-.verdict.d-request_materials { background: #fdf6ec; }
-.v-label { font-weight: 600; }
-.headline { margin-top: 12px; font-size: 16px; font-weight: 600; line-height: 1.6; color: #1f2d3d; }
-.look { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; font-size: 13px; }
+.bar { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; position: sticky; top: 64px; z-index: 5;
+  box-shadow: 0 2px 10px rgba(31, 45, 61, 0.06); border-left: 4px solid #909399; }
+.b-approve { border-left-color: #67c23a; }
+.b-reject { border-left-color: #f56c6c; }
+.b-request_materials, .b-escalate { border-left-color: #e6a23c; }
+.b-new, .b-run { border-left-color: #409eff; }
+.b-main { flex: 1; min-width: 0; }
+.b-label { font-weight: 600; }
+.b-title { margin-top: 6px; font-size: 16px; font-weight: 600; color: #1f2d3d; line-height: 1.5; }
+.b-actions { display: flex; align-items: center; gap: 8px; }
+.b-actions .el-button { margin-left: 0; }
+.placeholder .ph-row { display: flex; align-items: baseline; gap: 10px; padding: 8px 0; border-top: 1px dashed var(--fa-border); font-weight: 500; }
+.placeholder .ph-row .muted { font-weight: 400; font-size: 13px; }
+.placeholder .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #c0c4cc; align-self: center; }
+.dlg-hint { line-height: 1.6; margin-top: 6px; }
+.full { display: flex; align-items: center; margin-top: 4px; margin-left: -8px; }
+.look { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; font-size: 13px; }
 .look .el-button { margin-left: 0; }
-.full-toggle { margin-top: 6px; margin-left: -8px; }
-.reason { margin-top: 4px; padding: 10px 12px; background: rgba(255, 255, 255, 0.7); border-radius: 6px; line-height: 1.8; color: var(--fa-text-2); font-size: 13px; white-space: pre-wrap; }
+.reason { margin-top: 4px; padding: 10px 12px; background: #f7f8fa; border-radius: 6px; line-height: 1.8; color: var(--fa-text-2); font-size: 13px; white-space: pre-wrap; }
 .meta { margin-top: 8px; }
 .clause { margin-bottom: 12px; }
 .clause-text { margin-top: 4px; line-height: 1.7; color: var(--fa-text-2); white-space: pre-wrap; }
-.urgent { border-color: #f3d19e; box-shadow: 0 0 0 3px rgba(230, 162, 60, 0.12); }
 .hr { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 6px 0; border-top: 1px dashed var(--fa-border); }
 @media (max-width: 1200px) {
   .layout { grid-template-columns: 1fr; }

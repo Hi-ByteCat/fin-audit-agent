@@ -64,17 +64,17 @@ const retrieval = [
     <h1 class="page-title">系统效果</h1>
     <div class="kpis">
       <div class="card kpi" v-if="full">
-        <div class="k-label">结论正确率</div>
+        <div class="k-label">结论正确率 <el-tooltip content="初审建议与标准答案一致的比例"><span class="q">?</span></el-tooltip></div>
         <div class="k-big">{{ pct(full.written.accuracy) }}</div>
-        <div class="k-sub">完整 AI 审核，152 张测试单</div>
+        <div class="k-sub">智能初审，152 张测试单</div>
       </div>
       <div class="card kpi" v-if="full">
-        <div class="k-label">错放率</div>
+        <div class="k-label">错放率 <el-tooltip content="应该驳回或退回的单据中，被建议通过的比例。财务审核里代价最大的错误"><span class="q">?</span></el-tooltip></div>
         <div class="k-big">{{ pct(full.written.false_approve_rate) }}</div>
         <div class="k-sub">该退没退的单据，代价最大的错误</div>
       </div>
       <div class="card kpi" v-if="full">
-        <div class="k-label">转人工</div>
+        <div class="k-label">转人工 <el-tooltip content="系统拿不准、交给审核员判断的比例，不算错误"><span class="q">?</span></el-tooltip></div>
         <div class="k-big">{{ pct(full.written.escalation_rate) }}</div>
         <div class="k-sub">只按规则核对时为 5.9%</div>
       </div>
@@ -100,13 +100,13 @@ const retrieval = [
       </el-table>
       <div class="takeaways">
         <div class="tk"><b>规则核对零误差</b><span>给出单据真实内容时，结论与标准答案完全一致；误差都来自“看错票”</span></div>
-        <div class="tk"><b>AI 负责“看不清”</b><span>票号认错一位时去查验平台找到正确的票，转人工从 5.9% 降到 0.7%</span></div>
+        <div class="tk"><b>大模型负责“看不清”</b><span>票号认错一位时去查验平台找到正确的票，转人工从 5.9% 降到 0.7%</span></div>
         <div class="tk"><b>最薄弱：盖章</b><span>唯一的错放是缺章合同被看成有章，盖章只能看图判断</span></div>
       </div>
       <el-collapse v-model="openNotes" class="more">
         <el-collapse-item title="名词解释" name="terms">
           <p>评测在 152 张测试报销单上进行，单据、票据和企业都是合成的演示数据，每张都有标准答案。</p>
-          <p><b>错放</b>：应该驳回或退回的单据被通过了。<b>误拒</b>：合规的单据被驳回或退回。<b>转人工</b>：AI 拿不准、交给审核员处理，不算错误。</p>
+          <p><b>错放</b>：应该驳回或退回的单据被通过了。<b>误拒</b>：合规的单据被驳回或退回。<b>转人工</b>：系统拿不准、交给审核员处理，不算错误。</p>
           <p>另有约 20% 的单据违反的是没写进制度的规矩，只靠成文制度会被放过，见下方“从人工复核中学习”。</p>
         </el-collapse-item>
       </el-collapse>
@@ -195,6 +195,8 @@ const retrieval = [
 .kpi .k-sub { font-size: 12px; color: var(--fa-text-3); }
 .kpi.accent { border-color: #b3d8ff; background: linear-gradient(135deg, #f4f9ff, #fff); }
 .kpi.accent .k-big { color: #257de0; }
+.q { display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; border: 1px solid #c0c4cc;
+  font-size: 10px; color: var(--fa-text-3); cursor: help; margin-left: 2px; }
 .arrow { color: var(--fa-text-3); font-weight: 400; font-size: 22px; }
 .sub { font-weight: 400; font-size: 12px; color: var(--fa-text-3); margin-left: 8px; }
 .takeaways { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0 4px; }

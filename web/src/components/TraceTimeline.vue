@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// AI 审核过程：每一步一句白话；打开“技术细节”时显示工具名、参数和返回原文。审核进行中时实时追加。
+// 初审过程：每一步一句白话；打开“技术细节”时显示工具名、参数和返回原文。审核进行中时实时追加。
 import { computed } from 'vue'
 import type { TraceEvent } from '../api'
 import { tech } from '../utils'
@@ -16,6 +16,7 @@ const rows = computed<Row[]>(() => {
     if (e.type === 'text' && !e.content) continue
     if (!tech.value && z.kind === 'stage') continue
     const prev = out[out.length - 1]
+    if (z.kind === 'decision' && prev?.kind === 'decision' && prev.title === z.title) continue // 结论只写一次
     if (e.type === 'tool' && e.name === 'get_attachment' && prev && prev.raw[0].name === 'get_attachment') {
       const att = String((e.args as Record<string, unknown>)?.att_no || '')
       if (!prev.title.includes(att)) prev.title = prev.title.replace('的识别结果', `、${att} 的识别结果`)
@@ -52,7 +53,7 @@ const fmt = (x: unknown) => JSON.stringify(x, null, 1)
       </el-collapse>
     </el-timeline-item>
     <el-timeline-item v-if="running" color="#409eff">
-      <span class="muted">{{ runningText || 'AI 正在审核…' }}</span>
+      <span class="muted">{{ runningText || '正在初审…' }}</span>
     </el-timeline-item>
   </el-timeline>
 </template>

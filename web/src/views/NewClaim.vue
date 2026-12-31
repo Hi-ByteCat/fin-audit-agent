@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 新建报销单：填基本信息 → 上传票据（自动识别、生成费用明细）→ 核对明细 → 提交（可直接交给 AI 审核）。
+// 新建报销单：填基本信息 → 上传票据（自动识别、生成费用明细）→ 核对明细 → 提交（可直接开始初审）。
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -232,7 +232,7 @@ const keyOf = (a: AttachmentInfo) => a.fields.filter((f) => ['total', 'issue_dat
     <div class="row submit">
       <span class="spacer" />
       <el-button :loading="busy" :disabled="reading" @click="submit(false)">提交</el-button>
-      <el-button type="primary" :loading="busy" :disabled="reading" @click="submit(true)">提交并让 AI 审核</el-button>
+      <el-button type="primary" :loading="busy" :disabled="reading" @click="submit(true)">提交并开始初审</el-button>
     </div>
   </div>
 </template>

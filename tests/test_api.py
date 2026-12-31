@@ -68,19 +68,26 @@ def test_review_flow_and_feedback(client):
     assert stages[:4] == ["parse", "parse_done", "rules", "rules_done"]
     assert events[-1]["type"] == "done" and events[-1]["decision"] == "reject"
     assert all("zh" in e for e in events)
+    assert events[-1]["status"] == "pending_confirm"
     d = client.get(f"/api/claims/{no}").json()
-    assert d["status"] == "rejected" and len(d["reviews"]) == 1
+    assert d["status"] == "pending_confirm" and len(d["reviews"]) == 1  # 初审只给建议，等审核员确认
     rv = d["reviews"][0]
     assert all(i["title_zh"] and i["status_zh"] in ("符合", "不符合", "待确认") for i in rv["worksheet"]["items"])
     assert "_" not in rv["reason_zh"] and "#" not in rv["reason_zh"]
-    assert [l["to"] for l in d["audit_logs"]] == ["in_review", "rejected"]
-    # 已有结论：不能再次审核；人工意见只记录，不改变状态
+    assert [l["to"] for l in d["audit_logs"]] == ["in_review", "pending_confirm"]
     assert client.post(f"/api/claims/{no}/review", json={"mode": "rules"}).status_code == 409
-    r = client.post(f"/api/claims/{no}/human", json={"decision": "reject", "comment": "确认驳回", "reviewer": "张审核"})
-    j = r.json()
-    assert (j["ok"], j["changed_status"], j["status"]) == (True, False, "rejected")
-    ev = read_job(client, j["learn_job"])  # 复核结论与 AI 一致：只加入回放样本，不调用大模型
-    assert ev[-1]["type"] == "evolve_done" and ev[-1]["consistent"] and ev[0]["zh"]["title"] == "复核结论与 AI 一致"
+    # 结论与建议不同必须写理由；同意建议可以不写
+    assert client.post(f"/api/claims/{no}/human", json={"decision": "approve"}).status_code == 422
+    j = client.post(f"/api/claims/{no}/human", json={"decision": "reject", "reviewer": "张审核"}).json()
+    assert (j["ok"], j["changed_status"], j["status"]) == (True, True, "rejected")
+    ev = read_job(client, j["learn_job"])  # 与初审建议一致：只加入回放样本，不调用大模型
+    assert ev[-1]["type"] == "evolve_done" and ev[-1]["consistent"] and ev[0]["zh"]["title"] == "复核结论与初审建议一致"
+    d = client.get(f"/api/claims/{no}").json()
+    assert d["human_reviews"][0]["comment"] == "同意初审建议" and d["audit_logs"][-1]["actor_type"] == "human"
+    # 已有结论：意见只记录，不改变状态
+    j = client.post(f"/api/claims/{no}/human", json={"decision": "reject", "comment": "确认驳回"}).json()
+    assert (j["changed_status"], j["status"]) == (False, "rejected")
+    read_job(client, j["learn_job"])
     # 演示重置后可以重新审核
     assert client.post(f"/api/claims/{no}/reset").json()["status"] == "submitted"
     assert run_review(client, no)[-1]["decision"] == "reject"
@@ -101,6 +108,26 @@ def test_escalated_claim_needs_human(client):
     d = client.get(f"/api/claims/{no}").json()
     assert d["human_reviews"][0]["agent_decision"] == "escalate"
     assert d["audit_logs"][-1]["actor_type"] == "human"
+
+
+def test_home_groups_and_batch_confirm(client):
+    lab = labels()
+    nos = [n for n, l in sorted(lab.items()) if l["split"] == "test" and l["expected_outcome"] == "approve"
+           and not l.get("tricky")][:6]
+    jobs = client.post("/api/review-queue", json={"mode": "rules", "n": 2}).json()["jobs"]
+    assert len(jobs) == 2
+    for j in jobs.values():
+        read_job(client, j)
+    for no in nos:
+        if client.get(f"/api/claims/{no}").json()["status"] == "submitted":
+            run_review(client, no)
+    home = client.get("/api/home").json()
+    ok = [i["claim_no"] for i in home["groups"]["approve"]]
+    assert ok and all(i["reason"] for i in home["groups"]["approve"])
+    r = client.post("/api/claims/confirm", json={"claim_nos": ok}).json()
+    assert r["confirmed"] == ok
+    assert all(client.get(f"/api/claims/{n}").json()["status"] == "approved" for n in ok)
+    assert not client.get("/api/home").json()["groups"]["approve"]
 
 
 def test_humanize():
