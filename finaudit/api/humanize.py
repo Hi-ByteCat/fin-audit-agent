@@ -155,12 +155,23 @@ def worksheet(ws: dict, claim_no_of=None, kinds: dict | None = None) -> dict:
             "notes_zh": [text(n, claim_no_of) for n in ws.get("notes", [])]}
 
 
+def _overlap(a: str, b: str, n: int = 4) -> bool:
+    """两句话有 n 个字以上相同的片段，视为说的是同一件事。"""
+    return any(a[k:k + n] in b for k in range(len(a) - n + 1)) if len(a) >= n else a in b
+
+
+def dedup_titles(titles: list[str]) -> list[str]:
+    out = []
+    for t in titles:
+        if not any(t == k or _overlap(t, k) or _overlap(k, t) for k in out):
+            out.append(t)
+    return out
+
+
 def _names(items: list[dict], limit: int = 2) -> str:
-    seen = []
-    for i in items:
-        t = llm_title(i)
-        if t not in seen:
-            seen.append(t)
+    # 规则核对项排在大模型补充的问题前面，重复时保留规则的说法
+    items = sorted(items, key=lambda i: i["code"].startswith("LLM_"))
+    seen = dedup_titles([llm_title(i) for i in items])
     return "、".join(seen[:limit]) + (f" 等 {len(seen)} 项" if len(seen) > limit else "")
 
 

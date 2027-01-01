@@ -96,6 +96,9 @@ def action_of(decision: str) -> str | None:
     return decision if decision in ("reject", "request_materials") else None
 
 
+HINT_ZH = {"misread": "票据识别有误", "written_rule": "成文制度已有规定", "missing_experience": "制度没写、但应当遵守的规矩",
+           "exception": "特殊审批或个案处理"}
+
 class Evolver:
     def __init__(self, llm, loader: Loader, min_net: int = 1, max_tries: int = 3, retire_hurt: int = 2,
                  log: Callable[[str], None] | None = None, gate: bool = True, on: Callable | None = None):
@@ -175,7 +178,9 @@ class Evolver:
 
     # ───────────── 入口 ─────────────
     def on_feedback(self, session: Session, claim_no: str, result: dict, final: str, comment: str = "",
-                    processed: int = 0) -> db.EvolutionEvent:
+                    processed: int = 0, hint: str | None = None) -> db.EvolutionEvent:
+        """hint：审核员在页面上标注的原因。misread / written_rule / exception 不提炼经验，
+        missing_experience 跳过大模型归因直接提炼，nolearn 表示审核员选择不交给系统学习。"""
         items = result["worksheet"]["items"]
         fired = [i["code"] for i in items if i.get("source") == "experience" and i["status"] == "fail"]
         self.monitor(session, fired, final)
@@ -201,8 +206,15 @@ class Evolver:
                 for code in fired:
                     if self.revise(session, ctx, code, comment, ev, processed):
                         revised.add(code)
+            elif hint == "nolearn":
+                ev.attribution = "other"
+                ev.outcome = "审核员选择不交给系统学习"
+                self.on("attributed", category="other", explanation="审核员选择不交给系统学习")
             else:
-                cat, why = self.attribute(session, ctx, result, final, comment)
+                if hint in HINT_ZH:
+                    cat, why = ("other" if hint == "exception" else hint), f"审核员标注：{HINT_ZH[hint]}"
+                else:
+                    cat, why = self.attribute(session, ctx, result, final, comment)
                 ev.attribution = cat
                 self.on("attributed", category=cat, explanation=why)
                 if cat == "missing_experience" and action_of(final):

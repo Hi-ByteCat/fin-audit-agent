@@ -1,9 +1,9 @@
 <script setup lang="ts">
 // 经验库：系统从人工复核中学到的审核经验。每条经验都经过历史单据回放验证才生效，可以下线、恢复、回滚到任意一版。
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type EvolutionOverview, type Experience } from '../api'
-import { DECISION_LABEL, DECISION_TYPE, tech } from '../utils'
+import { DECISION_LABEL, DECISION_TYPE, dataVersion, tech } from '../utils'
 
 const data = ref<EvolutionOverview | null>(null)
 const tab = ref('exp')
@@ -32,13 +32,19 @@ async function rollback(v: number) {
   await ElMessageBox.confirm(`把经验库恢复到第 ${v} 版？之后新增的经验会下线，修改过的经验恢复为当时的内容。`, '回滚经验库', { type: 'warning' })
   await act(() => api.rollback(v), `已回滚到第 ${v} 版`)
 }
-async function preset(kind: string) {
-  const msg = kind === 'empty'
-    ? '清空经验库，从零开始。之后在报销单详情里给出和初审建议不同的结论并写明理由，就能看到系统现场学习。'
-    : '载入系统在离线评测中，从 448 张历史单据的复核里学到的经验。'
-  await ElMessageBox.confirm(msg, kind === 'empty' ? '清空经验库' : '载入学到的经验库', { type: 'warning' })
-  await act(() => api.preset(kind), '已完成')
-}
+const stats = computed(() => {
+  const a = active.value
+  const applied = a.reduce((s, e) => s + (e.applied || 0), 0)
+  const helped = a.reduce((s, e) => s + (e.helped || 0), 0)
+  return [
+    { label: '生效经验', v: `${a.length} 条`, sub: `已下线或未通过 ${others.value.length} 条` },
+    { label: '累计触发', v: `${applied} 次`, sub: applied ? `判对 ${helped} 次，准确率 ${Math.round((helped / applied) * 100)}%` : '还没有触发过' },
+    { label: '被审核员纠正', v: `${data.value?.corrections ?? 0} 次`, sub: '纠正时系统会分析原因' },
+    { label: '当前版本', v: `第 ${data.value?.version ?? '—'} 版`, sub: `回放样本 ${data.value?.cases ?? 0} 张` },
+  ]
+})
+const howOpen = ref(false)
+watch(dataVersion, load)
 const replayText = (e: Experience) => {
   const r = e.replay as Record<string, number>
   if (!r || r.cases === undefined) return ''
@@ -48,26 +54,26 @@ const replayText = (e: Experience) => {
 
 <template>
   <div v-if="data" class="page">
-    <div class="row head">
-      <h2>经验库</h2>
-      <span class="muted">第 {{ data.version }} 版 · 生效 {{ active.length }} 条 · 回放样本 {{ data.cases }} 张 · 累计被纠正 {{ data.corrections }} 次</span>
-      <span class="spacer" />
-      <el-button size="small" :disabled="busy" @click="preset('learned')">载入学到的经验库</el-button>
-      <el-button size="small" :disabled="busy" @click="preset('empty')">清空，从头学</el-button>
+    <div class="stats">
+      <div v-for="x in stats" :key="x.label" class="card stat">
+        <div class="s-l">{{ x.label }}</div><div class="s-v num">{{ x.v }}</div><div class="s-sub">{{ x.sub }}</div>
+      </div>
     </div>
-
-    <div class="flow">
-      <div class="step"><span class="n">1</span><div><b>审核员纠正</b><span>结论与初审建议不同，并写明理由</span></div></div>
-      <div class="step"><span class="n">2</span><div><b>分析原因</b><span>看错票、制度已有规定，还是缺一条规矩</span></div></div>
-      <div class="step"><span class="n">3</span><div><b>提炼经验</b><span>写成可以自动核对的检查</span></div></div>
-      <div class="step"><span class="n">4</span><div><b>回放验证</b><span>在已审单据上重跑，修正这张、不弄错别的</span></div></div>
-      <div class="step"><span class="n">5</span><div><b>生效并跟踪</b><span>帮倒忙多了自动下线</span></div></div>
+    <div class="how">
+      <el-button link type="primary" @click="howOpen = !howOpen">{{ howOpen ? '收起' : '经验是怎么来的？' }}</el-button>
+      <div v-if="howOpen" class="flow">
+        <div class="step"><span class="n">1</span><div><b>审核员纠正</b><span>结论与初审建议不同，并写明理由</span></div></div>
+        <div class="step"><span class="n">2</span><div><b>分析原因</b><span>看错票、制度已有规定，还是缺一条规矩</span></div></div>
+        <div class="step"><span class="n">3</span><div><b>提炼经验</b><span>写成可以自动核对的检查</span></div></div>
+        <div class="step"><span class="n">4</span><div><b>回放验证</b><span>在已审单据上重跑，修正这张、不弄错别的</span></div></div>
+        <div class="step"><span class="n">5</span><div><b>生效并跟踪</b><span>判错多了自动下线</span></div></div>
+      </div>
     </div>
     <el-alert v-if="data.learning.length" type="warning" :closable="false" show-icon title="正在从一次复核中学习…" class="intro" />
 
     <el-tabs v-model="tab">
       <el-tab-pane :label="`生效中的经验（${active.length}）`" name="exp">
-        <el-empty v-if="!active.length" description="经验库是空的。去报销单详情里给出与初审建议不同的结论，系统就会开始学习。" />
+        <el-empty v-if="!active.length" description="经验库是空的。在单据详情里给出与初审建议不同的结论并写明理由，系统就会开始学习。" />
         <div v-for="e in active" :key="e.code" class="card exp">
           <div class="row">
             <b class="t">{{ e.title }}</b>
@@ -88,8 +94,8 @@ const replayText = (e: Experience) => {
             </div>
             <div class="nums">
               <div><b>{{ e.applied }}</b><span>触发</span></div>
-              <div><b class="good">{{ e.helped }}</b><span>帮对</span></div>
-              <div><b :class="{ bad: e.hurt }">{{ e.hurt }}</b><span>帮倒忙</span></div>
+              <div><b class="good">{{ e.helped }}</b><span>判对</span></div>
+              <div><b :class="{ bad: e.hurt }">{{ e.hurt }}</b><span>判错</span></div>
             </div>
           </div>
           <div v-if="tech" class="tech">
@@ -151,7 +157,7 @@ const replayText = (e: Experience) => {
           <div class="cond">{{ e.condition }}</div>
           <div class="muted small">
             来自复核：{{ e.source_cases.map((c) => c.claim_no).join('、') }}
-            <template v-if="e.status === 'retired'"> · 触发 {{ e.applied }} 次，帮倒忙 {{ e.hurt }} 次</template>
+            <template v-if="e.status === 'retired'"> · 触发 {{ e.applied }} 次，判错 {{ e.hurt }} 次</template>
           </div>
           <div v-if="e.status === 'rejected' && e.history.length" class="muted small">{{ e.history[e.history.length - 1].why }}</div>
           <pre v-if="tech && e.check" class="mono">{{ e.check }}</pre>
@@ -162,8 +168,14 @@ const replayText = (e: Experience) => {
 </template>
 
 <style scoped>
-.head { align-items: baseline; gap: 12px; margin-bottom: 12px; }
-.head h2 { margin: 0; font-size: 20px; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+.stats .card + .card { margin-top: 0; }
+.stat { padding: 14px 18px; }
+.s-l { color: var(--fa-text-2); font-size: 13px; }
+.s-v { font-size: 22px; font-weight: 600; margin: 4px 0 2px; color: #1f2d3d; }
+.s-sub { font-size: 12px; color: var(--fa-text-3); }
+.how { margin: 8px 0 4px; }
+.how .flow { margin-top: 8px; }
 .intro { margin-bottom: 12px; }
 .exp { padding: 14px 16px; margin-bottom: 10px; }
 .exp .row { gap: 8px; align-items: center; }

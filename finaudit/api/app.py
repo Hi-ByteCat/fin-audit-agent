@@ -237,11 +237,11 @@ def get_llm():
     return LLM()
 
 
-def run_evolve(job: Job, result: dict, final: str, comment: str):
+def run_evolve(job: Job, result: dict, final: str, comment: str, hint: str | None = None):
     """人工复核之后：监控经验效果；结论被改时归因、提炼、回放验证。"""
     try:
         ev = EVO.learn(get_llm(), job.claim_no, result, final, comment,
-                       on=lambda kind, **kw: job.emit({"type": "evolve", "kind": kind, **kw}))
+                       on=lambda kind, **kw: job.emit({"type": "evolve", "kind": kind, **kw}), hint=hint)
         job.finish({"type": "evolve_done", "outcome": ev.outcome, "attribution": ev.attribution,
                     "consistent": ev.system_decision == ev.final_decision})
     except Exception as e:
@@ -299,6 +299,39 @@ def health():
 
 
 # ───────────────────────── 工作台首页 ─────────────────────────
+def risk_of(c: db.Claim, r: db.ReviewRecord | None) -> tuple[str, list[str]]:
+    """风险等级：高风险的单据不能批量通过，必须打开看原票。"""
+    items = ((r.worksheet or {}).get("items") or []) if r else []
+    high, mid = [], []
+    if c.total_amount >= 20000:
+        high.append("金额在 2 万元以上")
+    if any(i["status"] == "uncertain" for i in items):
+        high.append("有内容识别不清，需要看原票")
+    if any(i["code"].startswith("LLM_") and i["status"] != "pass" for i in items):
+        high.append("发现制度条款以外的问题")
+    if c.total_amount >= 5000:
+        mid.append("金额在 5000 元以上")
+    if any(i.get("highlight") and i.get("source") == "rule+tool" for i in items):
+        mid.append("系统更正过识别内容")
+    return ("high", high) if high else ("medium", mid) if mid else ("low", [])
+
+
+def dept_names(s: Session) -> dict:
+    return dict(s.execute(select(db.Employee.id, db.Department.name)
+                          .join(db.Department, db.Employee.department_id == db.Department.id)).all())
+
+
+def claim_brief(s: Session, c: db.Claim, r: db.ReviewRecord | None, depts: dict) -> dict:
+    e = s.get(db.Employee, c.employee_id)
+    level, why = risk_of(c, r)
+    return {"claim_no": c.claim_no, "title": c.title, "subtype_label": SUBTYPE_ZH.get(c.subtype),
+            "employee": e.name, "department": depts.get(e.id), "total": c.total_amount,
+            "submit_date": str(c.submit_date), "status": c.status, "attachments": len(c.attachments),
+            "decision": r.decision if r else None, "mode": MODE_ZH.get(r.mode) if r else None,
+            "reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of) if r else "",
+            "reviewed_at": str(r.created_at)[:19] if r else "", "risk": level, "risk_why": why}
+
+
 @app.get("/api/home")
 def home():
     """我的待办：初审给出建议后，按“该怎么处理”分组。"""
@@ -308,31 +341,71 @@ def home():
         today = dt.datetime.combine(dt.date.today(), dt.time())
         todo = [c for c in claims if c.status in (Status.PENDING_HUMAN.value, Status.PENDING_CONFIRM.value)]
         last = latest_reviews(s, [c.id for c in todo])
-        depts = dict(s.execute(select(db.Employee.id, db.Department.name)
-                               .join(db.Department, db.Employee.department_id == db.Department.id)).all())
-
-        def brief(c, r):
-            e = s.get(db.Employee, c.employee_id)
-            return {"claim_no": c.claim_no, "title": c.title, "subtype_label": SUBTYPE_ZH.get(c.subtype),
-                    "employee": e.name, "department": depts.get(e.id), "total": c.total_amount,
-                    "submit_date": str(c.submit_date), "status": c.status,
-                    "decision": r.decision if r else None, "mode": MODE_ZH.get(r.mode) if r else None,
-                    "reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of) if r else "",
-                    "at": str(r.created_at)[:16] if r else ""}
-
+        depts = dept_names(s)
         groups = {"review": [], "approve": [], "return": []}
         for c in sorted(todo, key=lambda c: -(last[c.id].id if c.id in last else 0)):
             r = last.get(c.id)
             key = ("review" if c.status == Status.PENDING_HUMAN.value
                    else "approve" if r and r.decision == "approve" else "return")
-            groups[key].append(brief(c, r))
+            groups[key].append(claim_brief(s, c, r, depts))
         today_recs = s.scalars(select(db.ReviewRecord).where(db.ReviewRecord.created_at >= today)).all()
         return {"unreviewed": by.get(Status.SUBMITTED.value, 0), "groups": groups,
                 "today_reviews": len(today_recs),
+                "avg_seconds": round(sum(r.seconds for r in today_recs) / len(today_recs), 1) if today_recs else None,
                 "today_confirmed": s.scalar(select(func.count(db.HumanReview.id))
                                             .where(db.HumanReview.created_at >= today)) or 0,
                 "done": sum(by.get(k, 0) for k in ("approved", "rejected", "pending_materials")),
                 "running": len(running_jobs()), "llm": llm_configured()}
+
+
+@app.get("/api/ops")
+def ops():
+    """运营看板：从演示库实时统计处理量、建议采纳率、拦截金额、常见问题和各部门情况。"""
+    with store.session() as s:
+        claims = [c for c in s.scalars(select(db.Claim).where(db.Claim.is_history.is_(False))) if reviewable(c)]
+        by = Counter(c.status for c in claims)
+        last = latest_reviews(s, [c.id for c in claims])
+        depts = dept_names(s)
+        hrs = s.scalars(select(db.HumanReview).where(db.HumanReview.changed_status.is_(True))).all()
+        judged = [h for h in hrs if h.agent_decision and h.agent_decision != "escalate"]
+        agree = sum(h.agent_decision == h.human_decision for h in judged)
+        reasons = Counter()
+        for r in last.values():
+            items = (r.worksheet or {}).get("items") or []
+            bad = sorted([i for i in items if i["status"] == "fail"], key=lambda i: i["code"].startswith("LLM_"))
+            for t in H.dedup_titles([H.llm_title(i) for i in bad]):
+                reasons[t] += 1
+
+        def amount(st):
+            return round(sum(c.total_amount for c in claims if c.status in st), 2)
+
+        dept = {}
+        for c in claims:
+            d = dept.setdefault(depts.get(c.employee_id) or "—", Counter())
+            d["total"] += 1
+            d[c.status] += 1
+        modes = {}
+        for r in s.scalars(select(db.ReviewRecord)).all():
+            m = modes.setdefault(MODE_ZH.get(r.mode, r.mode), [0, 0.0])
+            m[0] += 1
+            m[1] += r.seconds
+        exps = s.scalars(select(db.Experience).where(db.Experience.status == L.ACTIVE)).all()
+        return {
+            "claims": len(claims), "reviewed": sum(1 for c in claims if c.id in last),
+            "unreviewed": by.get(Status.SUBMITTED.value, 0),
+            "suggestions": [[H.DECISION_ZH.get(k, k), v] for k, v in Counter(r.decision for r in last.values()).most_common()],
+            "confirmed": len(hrs), "adoption": round(agree / len(judged), 4) if judged else None, "judged": len(judged),
+            "approved_amount": amount({"approved"}), "blocked_amount": amount({"rejected", "pending_materials"}),
+            "pending_amount": amount({"pending_confirm", "pending_human"}),
+            "reasons": reasons.most_common(8),
+            "departments": sorted(({"name": k, "total": v["total"], "approved": v["approved"],
+                                    "returned": v["rejected"] + v["pending_materials"],
+                                    "pending": v["pending_confirm"] + v["pending_human"], "unreviewed": v["submitted"]}
+                                   for k, v in dept.items()), key=lambda x: -x["total"]),
+            "modes": [{"mode": k, "count": n, "avg_seconds": round(t / n, 1)} for k, (n, t) in modes.items()],
+            "experiences": {"active": len(exps), "applied": sum(e.applied for e in exps),
+                            "helped": sum(e.helped for e in exps), "hurt": sum(e.hurt for e in exps)},
+        }
 
 
 @app.get("/api/metrics")
@@ -382,14 +455,26 @@ def evolution_runs() -> list[dict]:
 
 
 # ───────────────────────── 单据 ─────────────────────────
+@app.get("/api/departments")
+def departments():
+    with store.session() as s:
+        return [d.name for d in s.scalars(select(db.Department).order_by(db.Department.id))]
+
+
+SORTS = {"date_desc": (db.Claim.submit_date.desc(), db.Claim.id.desc()), "date_asc": (db.Claim.submit_date, db.Claim.id),
+         "amount_desc": (db.Claim.total_amount.desc(),), "amount_asc": (db.Claim.total_amount,)}
+
+
 @app.get("/api/claims")
-def list_claims(status: str | None = None, subtype: str | None = None, q: str | None = None,
-                page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100)):
+def list_claims(status: str | None = None, subtype: str | None = None, q: str | None = None, dept: str | None = None,
+                sort: str = "date_desc", page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100)):
     with store.session() as s:
         stmt = (select(db.Claim, db.Employee, db.Department)
                 .join(db.Employee, db.Claim.employee_id == db.Employee.id)
                 .join(db.Department, db.Employee.department_id == db.Department.id)
-                .where(db.Claim.is_history.is_(False)).order_by(db.Claim.id.desc()))
+                .where(db.Claim.is_history.is_(False)).order_by(*SORTS.get(sort, SORTS["date_desc"])))
+        if dept:
+            stmt = stmt.where(db.Department.name == dept)
         if status:
             stmt = stmt.where(db.Claim.status == status)
         if subtype:
@@ -411,7 +496,8 @@ def list_claims(status: str | None = None, subtype: str | None = None, q: str | 
                           "attachments": len(c.attachments), "uploaded": any(a.att_no.startswith("UP") for a in c.attachments),
                           "running": c.claim_no in run,
                           "last_decision": r.decision if r else None, "last_mode": MODE_ZH.get(r.mode) if r else None,
-                          "last_reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of) if r else None})
+                          "last_reason": H.headline(r.decision, r.worksheet, r.reason, claim_no_of) if r else None,
+                          "risk": risk_of(c, r)[0] if r else None})
         return {"total": total, "items": items}
 
 
@@ -561,6 +647,8 @@ class HumanIn(BaseModel):
     decision: str = PField(..., pattern="^(approve|reject|request_materials)$")
     comment: str = PField("", max_length=1000)
     reviewer: str = PField("审核员", min_length=1, max_length=32)
+    tag: str | None = PField(None, pattern="^(misread|written_rule|missing_experience|exception)$")
+    learn: bool = True
 
 
 @app.post("/api/claims/{claim_no}/human")
@@ -604,7 +692,8 @@ def human_review(claim_no: str, body: HumanIn):
     if result is not None and (llm_configured() or result["decision"] == body.decision):
         job = Job(claim_no, "evolve")
         JOBS[job.id] = job
-        threading.Thread(target=run_evolve, args=(job, result, body.decision, comment), daemon=True).start()
+        hint = body.tag if body.learn else "nolearn"
+        threading.Thread(target=run_evolve, args=(job, result, body.decision, comment, hint), daemon=True).start()
         job_id = job.id
     return {"ok": True, "changed_status": changed, "status": status, "learn_job": job_id}
 
@@ -622,7 +711,8 @@ def confirm_batch(body: ConfirmIn):
         with store.session() as s:
             c = s.scalar(select(db.Claim).where(db.Claim.claim_no == no))
             r = latest_reviews(s, [c.id]).get(c.id) if c and c.status == Status.PENDING_CONFIRM.value else None
-        if r is None or r.decision == "escalate":
+            high = r is not None and risk_of(c, r)[0] == "high"
+        if r is None or r.decision == "escalate" or high:  # 高风险单据必须逐张打开确认
             continue
         try:
             human_review(no, HumanIn(decision=r.decision, reviewer=body.reviewer))
@@ -743,6 +833,14 @@ async def upload(request: Request):
 async def _in_pool(fn, *args):
     import asyncio
     return await asyncio.get_running_loop().run_in_executor(POOL, fn, *args)
+
+
+@app.get("/api/uploads/{no}")
+def upload_info(no: str):
+    """已上传并识别的票据（票据快检转为报销单时用）。"""
+    if not intake.parsed(no):
+        raise HTTPException(404, "没有这张票据的识别结果")
+    return upload_view(intake.parse(no))
 
 
 @app.get("/api/uploads/{no}/image")

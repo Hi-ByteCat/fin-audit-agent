@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 票据快检：拖进发票照片，马上识别并检查抬头、查验、查重、报销时限。
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { Loading } from '@element-plus/icons-vue'
 import { api, type AttachmentInfo, type QuickCheck } from '../api'
 import AttachmentViewer from '../components/AttachmentViewer.vue'
@@ -17,8 +18,36 @@ interface Result {
   hl: string[]
 }
 
+const router = useRouter()
 const date = ref(today())
 const results = ref<Result[]>([])
+// 最近快检记录：只记票据编号，回来时重新读取识别结果
+const RECENT_KEY = 'fa-quick-recent'
+interface Recent { att_no: string; name: string; at: string; verdict: string }
+const recent = ref<Recent[]>(JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'))
+function remember(r: Result) {
+  const v = r.isInvoice ? verdict(r).text : '只识别内容'
+  recent.value = [{ att_no: r.att!.att_no, name: r.name, at: new Date().toLocaleString('zh-CN', { hour12: false }), verdict: v },
+    ...recent.value.filter((x) => x.att_no !== r.att!.att_no)].slice(0, 10)
+  localStorage.setItem(RECENT_KEY, JSON.stringify(recent.value))
+}
+function reopen(x: Recent) {
+  run(x.name, () => api.uploadInfo(x.att_no))
+}
+function clearRecent() {
+  recent.value = []
+  localStorage.removeItem(RECENT_KEY)
+}
+const okAtts = computed(() => results.value.filter((r) => r.state === 'done' && r.att).map((r) => r.att!.att_no))
+function toClaim(nos: string[]) {
+  router.push({ path: '/new', query: { att: nos.join(',') } })
+}
+const CHECKS = [
+  { t: '发票抬头为本公司', d: '购买方名称和税号与本公司一致' },
+  { t: '发票查验', d: '到发票查验平台核对票面金额、日期，确认不是作废或红冲的发票' },
+  { t: '未重复报销', d: '这张发票没有在其他单据里报销过' },
+  { t: '在报销时限内', d: '开票日期距报销日期不超过制度规定的期限' },
+]
 const samples = ref<{ key: string; title: string; desc: string; date: string }[]>([])
 let seq = 0
 
@@ -42,6 +71,7 @@ async function run(name: string, fn: () => Promise<AttachmentInfo>, day?: string
     r.att = await fn()
     await check(r)
     r.state = 'done'
+    remember(r)
   } catch (e) {
     r.state = 'error'
     r.error = (e as Error).message
@@ -68,7 +98,6 @@ const verdict = (r: Result) => {
 
 <template>
   <div class="page">
-    <h1 class="page-title">票据快检</h1>
     <div class="card">
       <div class="top">
         <el-upload drag multiple :show-file-list="false" accept="image/jpeg,image/png,image/webp" :auto-upload="false"
@@ -86,11 +115,31 @@ const verdict = (r: Result) => {
           <div class="samples">
             <el-button v-for="s in samples" :key="s.key" size="small" @click="run(`示例：${s.title}`, () => api.sampleQuick(s.key), s.date)">{{ s.title }}</el-button>
           </div>
-          <div class="muted tiny">示例来自演示数据，报销日期会自动设为原单据的提交日期。</div>
         </div>
       </div>
-      <el-alert type="info" :closable="false" show-icon class="privacy"
-                title="演示环境的发票查验平台是模拟的，只认识本系统生成的发票。识别时票面文字会发送给大模型服务，请不要上传含敏感信息的真实票据。" />
+    </div>
+
+    <div v-if="!results.length" class="grid2">
+      <div class="card">
+        <div class="card-title">会检查什么</div>
+        <div v-for="c in CHECKS" :key="c.t" class="ck"><b>{{ c.t }}</b><span class="muted">{{ c.d }}</span></div>
+        <div class="muted small" style="margin-top: 8px">识别时票面内容会发送给识别模型，请不要上传含敏感信息的票据。</div>
+      </div>
+      <div class="card">
+        <div class="row"><div class="card-title" style="margin: 0">最近快检</div><span class="spacer" />
+          <el-button v-if="recent.length" link size="small" @click="clearRecent">清空</el-button></div>
+        <div v-if="!recent.length" class="muted small" style="margin-top: 10px">还没有快检记录</div>
+        <div v-for="x in recent" :key="x.att_no" class="rec clickable" @click="reopen(x)">
+          <span class="mono small">{{ x.att_no }}</span><span class="rn">{{ x.name }}</span>
+          <span class="spacer" /><span class="muted small">{{ x.verdict }}</span><span class="muted small">{{ x.at }}</span>
+        </div>
+      </div>
+    </div>
+    <div v-else class="row actions">
+      <span class="muted small">已检查 {{ results.length }} 张</span>
+      <span class="spacer" />
+      <el-button :disabled="!okAtts.length" @click="toClaim(okAtts)">用这 {{ okAtts.length }} 张票据新建报销单</el-button>
+      <el-button @click="results = []">清空结果</el-button>
     </div>
 
     <div v-for="r in results" :key="r.id" class="card result">
@@ -101,6 +150,7 @@ const verdict = (r: Result) => {
           <span class="muted small">识别用时 {{ r.att.seconds }} 秒<template v-if="tech"> · {{ r.att.method }}</template></span>
           <span class="spacer" />
           <el-tag v-if="r.isInvoice" :type="verdict(r).type as any" effect="dark" size="large">{{ verdict(r).text }}</el-tag>
+          <el-button size="small" @click="toClaim([r.att.att_no])">转为新建报销单</el-button>
         </template>
         <span v-else-if="r.state === 'reading'" class="muted"><el-icon class="is-loading"><Loading /></el-icon> 正在识别…</span>
         <el-tag v-else type="danger">{{ r.error }}</el-tag>
@@ -142,7 +192,15 @@ const verdict = (r: Result) => {
 .drop-icon { font-size: 34px; }
 .side .samples { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .side .samples .el-button { margin: 0; }
-.privacy { margin-top: 14px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.grid2 .card + .card { margin-top: 0; }
+.ck { display: flex; flex-direction: column; padding: 7px 0; border-bottom: 1px dashed var(--fa-border); font-size: 13px; line-height: 1.6; }
+.ck:last-of-type { border-bottom: 0; }
+.rec { display: flex; gap: 10px; align-items: center; padding: 7px 4px; border-bottom: 1px solid #f2f3f5; font-size: 13px; }
+.rec:hover { background: #f7f9fc; }
+.rn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.actions { margin: 4px 0 12px; }
+.small { font-size: 12px; }
 .result .head { gap: 10px; margin-bottom: 12px; }
 .body { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; align-items: start; }
 .check { border-left: 4px solid #67c23a; background: #f6fbf3; border-radius: 6px; padding: 8px 12px; margin-bottom: 8px; }

@@ -84,10 +84,12 @@ def test_review_flow_and_feedback(client):
     assert ev[-1]["type"] == "evolve_done" and ev[-1]["consistent"] and ev[0]["zh"]["title"] == "复核结论与初审建议一致"
     d = client.get(f"/api/claims/{no}").json()
     assert d["human_reviews"][0]["comment"] == "同意初审建议" and d["audit_logs"][-1]["actor_type"] == "human"
-    # 已有结论：意见只记录，不改变状态
-    j = client.post(f"/api/claims/{no}/human", json={"decision": "reject", "comment": "确认驳回"}).json()
+    # 已有结论：意见只记录，不改变状态；选择不交给系统学习时不归因、不提炼
+    j = client.post(f"/api/claims/{no}/human", json={"decision": "approve", "comment": "个案特批，同意", "learn": False}).json()
     assert (j["changed_status"], j["status"]) == (False, "rejected")
-    read_job(client, j["learn_job"])
+    ev = read_job(client, j["learn_job"])
+    assert ev[-1]["type"] == "evolve_done" and ev[-1]["attribution"] == "other"
+    assert client.post(f"/api/claims/{no}/human", json={"decision": "reject", "comment": "x理由", "tag": "bad"}).status_code == 422
     # 演示重置后可以重新审核
     assert client.post(f"/api/claims/{no}/reset").json()["status"] == "submitted"
     assert run_review(client, no)[-1]["decision"] == "reject"
@@ -122,12 +124,21 @@ def test_home_groups_and_batch_confirm(client):
         if client.get(f"/api/claims/{no}").json()["status"] == "submitted":
             run_review(client, no)
     home = client.get("/api/home").json()
-    ok = [i["claim_no"] for i in home["groups"]["approve"]]
-    assert ok and all(i["reason"] for i in home["groups"]["approve"])
-    r = client.post("/api/claims/confirm", json={"claim_nos": ok}).json()
-    assert r["confirmed"] == ok
+    group = home["groups"]["approve"]
+    assert group and all(i["reason"] and i["risk"] in ("low", "medium", "high") for i in group)
+    ok = [i["claim_no"] for i in group if i["risk"] != "high"]
+    high = [i["claim_no"] for i in group if i["risk"] == "high"]
+    r = client.post("/api/claims/confirm", json={"claim_nos": [i["claim_no"] for i in group]}).json()
+    assert r["confirmed"] == ok  # 高风险单据不能批量通过
     assert all(client.get(f"/api/claims/{n}").json()["status"] == "approved" for n in ok)
-    assert not client.get("/api/home").json()["groups"]["approve"]
+    assert [i["claim_no"] for i in client.get("/api/home").json()["groups"]["approve"]] == high
+    # 运营看板、排序、按部门筛选
+    o = client.get("/api/ops").json()
+    assert o["confirmed"] >= len(ok) and o["adoption"] == 1.0 and o["approved_amount"] > 0
+    rows = client.get("/api/claims", params={"sort": "amount_desc", "size": 10}).json()["items"]
+    assert [x["total"] for x in rows] == sorted((x["total"] for x in rows), reverse=True)
+    dept = rows[0]["department"]
+    assert all(x["department"] == dept for x in client.get("/api/claims", params={"dept": dept}).json()["items"])
 
 
 def test_humanize():

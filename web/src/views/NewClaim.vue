@@ -1,13 +1,14 @@
 <script setup lang="ts">
 // 新建报销单：填基本信息 → 上传票据（自动识别、生成费用明细）→ 核对明细 → 提交（可直接开始初审）。
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
 import { api, type AttachmentInfo, type Employee, type Line } from '../api'
 import { CATEGORIES, SUBTYPES, money, today } from '../utils'
 
 const router = useRouter()
+const route = useRoute()
 const form = reactive({
   emp_no: '',
   subtype: 'office',
@@ -28,6 +29,9 @@ let seq = 0
 
 onMounted(async () => {
   searchEmp('')
+  // 从票据快检转过来：带上已识别的票据
+  const atts = String(route.query.att || '').split(',').filter(Boolean)
+  atts.forEach((no, i) => addUpload(`快检票据 ${i + 1}`, () => api.uploadInfo(no)))
   try { samples.value = (await api.samples()).claims } catch { /* 没有示例 */ }
 })
 
@@ -124,7 +128,7 @@ const keyOf = (a: AttachmentInfo) => a.fields.filter((f) => ['total', 'issue_dat
 <template>
   <div class="page narrow">
     <div class="row" style="margin-bottom: 16px">
-      <h1 class="page-title" style="margin: 0">新建报销单</h1>
+      <span class="muted">填写基本信息，上传票据后会自动识别并生成费用明细</span>
       <span class="spacer" />
       <el-dropdown v-if="samples.length" trigger="click" :disabled="busy" @command="useSample">
         <el-button size="small">用示例材料填写 ▾</el-button>
@@ -193,7 +197,7 @@ const keyOf = (a: AttachmentInfo) => a.fields.filter((f) => ['total', 'issue_dat
         </div>
       </div>
       <el-alert type="info" :closable="false" show-icon style="margin-top: 12px"
-                title="识别时票面文字会发送给大模型服务；演示环境的发票查验平台是模拟的，只认识本系统生成的发票。请不要上传含敏感信息的真实票据。" />
+                title="识别时票面内容会发送给识别模型，请不要上传含敏感信息的票据。" />
     </div>
 
     <div class="card">

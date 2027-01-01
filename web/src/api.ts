@@ -16,6 +16,7 @@ export interface ClaimRow {
   last_decision: string | null
   last_mode: string | null
   last_reason: string | null
+  risk: string | null
 }
 
 export interface FieldInfo {
@@ -185,6 +186,9 @@ const enc = encodeURIComponent
 export const api = {
   health: () => request<{ ok: boolean; llm: boolean; agents_ready: boolean; vlm: boolean }>('/api/health'),
   home: () => request<Record<string, any>>('/api/home'),
+  ops: () => request<Record<string, any>>('/api/ops'),
+  departments: () => request<string[]>('/api/departments'),
+  uploadInfo: (no: string) => request<AttachmentInfo>(`/api/uploads/${enc(no)}`),
   metrics: () => request<{ evals: Record<string, any>[]; evolution: EvolveRun[] }>('/api/metrics'),
   evolution: () => request<EvolutionOverview>('/api/evolution'),
   expStatus: (code: string, status: string) => post<{ ok: boolean }>(`/api/evolution/experiences/${enc(code)}/status`, { status }),
@@ -199,7 +203,7 @@ export const api = {
   review: (no: string, mode: string) => post<{ job_id: string }>(`/api/claims/${enc(no)}/review`, { mode }),
   reviewQueue: (mode: string, n: number) => post<{ jobs: Record<string, string> }>('/api/review-queue', { mode, n }),
   confirm: (claim_nos: string[], reviewer: string) => post<{ ok: boolean; confirmed: string[] }>('/api/claims/confirm', { claim_nos, reviewer }),
-  human: (no: string, body: { decision: string; comment: string; reviewer: string }) =>
+  human: (no: string, body: { decision: string; comment: string; reviewer: string; tag?: string | null; learn?: boolean }) =>
     post<{ ok: boolean; changed_status: boolean; status: string; learn_job: string | null }>(`/api/claims/${enc(no)}/human`, body),
   reset: (no: string) => post<{ ok: boolean }>(`/api/claims/${enc(no)}/reset`),
   resetAll: () => post<{ ok: boolean }>('/api/admin/reset'),

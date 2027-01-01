@@ -122,10 +122,10 @@ class Evolution:
             s.commit()
 
     # ───────────── 学习任务 ─────────────
-    def learn(self, llm, claim_no: str, result: dict, final: str, comment: str, on) -> db.EvolutionEvent:
+    def learn(self, llm, claim_no: str, result: dict, final: str, comment: str, on, hint: str | None = None) -> db.EvolutionEvent:
         with self.store.lock, Session(self.store.engine, expire_on_commit=False) as s:
             n = s.scalar(select(func.count(db.EvolutionEvent.id))) or 0
-            ev = Evolver(llm, self.loader(s), on=on).on_feedback(s, claim_no, result, final, comment, processed=n + 1)
+            ev = Evolver(llm, self.loader(s), on=on).on_feedback(s, claim_no, result, final, comment, processed=n + 1, hint=hint)
             s.commit()
             return ev
 

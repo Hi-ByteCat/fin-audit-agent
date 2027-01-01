@@ -27,6 +27,21 @@ export const SUGGEST_LABEL: Record<string, string> = {
 export const reviewer = ref(localStorage.getItem('fa-reviewer') || '审核员')
 watch(reviewer, (v) => localStorage.setItem('fa-reviewer', v))
 
+/** 风险等级：高风险单据不能批量通过 */
+export const RISK_LABEL: Record<string, string> = { high: '高', medium: '中', low: '低' }
+export const RISK_TYPE: Record<string, 'danger' | 'warning' | 'info'> = { high: 'danger', medium: 'warning', low: 'info' }
+
+/** 距今多久：“3 分钟前”“2 小时前”“5 天前” */
+export const ago = (s: string) => {
+  if (!s) return ''
+  const m = Math.max(0, Math.round((Date.now() - new Date(s.replace(' ', 'T')).getTime()) / 60000))
+  return m < 1 ? '刚刚' : m < 60 ? `${m} 分钟前` : m < 1440 ? `${Math.round(m / 60)} 小时前` : `${Math.round(m / 1440)} 天前`
+}
+
+/** 演示控制台：页面上不放演示用的按钮，统一收在这里 */
+export const demoOpen = ref(false)
+export const dataVersion = ref(0) // 演示控制台改了数据后，页面据此刷新
+
 /** 使用引导：页面第一次打开时自动显示；右上角“使用引导”可以重看 */
 export const tourNonce = ref(0)
 export function firstVisit(page: string) {

@@ -89,9 +89,50 @@ function pickField(name: string) {
 const toDecide = computed(() => !!c.value && ['pending_confirm', 'pending_human'].includes(c.value.status))
 const finalDone = computed(() => !!c.value && !!review.value && ['approved', 'rejected', 'pending_materials'].includes(c.value.status))
 const suggestion = computed(() => (c.value?.status === 'pending_human' ? 'escalate' : review.value?.decision))
-const dlg = reactive({ open: false, decision: 'approve', comment: '', busy: false })
+const dlg = reactive({ open: false, decision: 'approve', comment: '', busy: false, tag: '' as string, learn: true })
+// 退回、驳回时按核对中发现的问题起草意见；审核员改过就不再覆盖
+// 两句话有 4 个字以上相同的片段，视为说的是同一件事（与后端去重一致）
+const overlap = (a: string, b: string) => {
+  if (a.length < 4) return b.includes(a)
+  for (let k = 0; k + 4 <= a.length; k++) if (b.includes(a.slice(k, k + 4))) return true
+  return false
+}
+const draftText = ref('')
+function draftFor(decision: string) {
+  if (decision === 'approve') return ''
+  const items = (review.value?.worksheet.items || []).filter((i) => i.status === 'fail' || i.status === 'uncertain')
+  const seen: string[] = []
+  for (const i of [...items].sort((a, b) => Number(a.code.startsWith('LLM_')) - Number(b.code.startsWith('LLM_')))) {
+    const t = i.title_zh
+    if (!seen.some((k) => overlap(k, t) || overlap(t, k))) seen.push(t)
+  }
+  if (!seen.length) return ''
+  const list = seen.map((t, k) => `${k + 1}. ${t}`).join('\n')
+  return decision === 'request_materials' ? `请补充以下材料后重新提交：\n${list}` : `经审核，本单存在以下问题，予以驳回：\n${list}`
+}
+function setDraft(decision: string) {
+  if (dlg.comment && dlg.comment !== draftText.value) return
+  draftText.value = draftFor(decision)
+  dlg.comment = draftText.value
+}
 function decide(decision: string) {
-  Object.assign(dlg, { open: true, decision, comment: '' })
+  draftText.value = ''
+  Object.assign(dlg, { open: true, decision, comment: '', tag: '', learn: true })
+  setDraft(decision)
+}
+watch(() => dlg.decision, setDraft)
+// 结论与初审建议不同时，审核员可以直接标注原因，系统据此决定要不要学
+const disagrees = computed(() => !!suggestion.value && suggestion.value !== 'escalate' && dlg.decision !== suggestion.value)
+const TAGS = [
+  { v: 'misread', label: '票据识别有误', tip: '系统看错了票面内容，不需要学' },
+  { v: 'written_rule', label: '制度里有规定', tip: '成文制度已有规定，系统没核对到' },
+  { v: 'missing_experience', label: '制度没写的规矩', tip: '财务内部一直这样执行，系统会学成一条经验' },
+  { v: 'exception', label: '特殊审批', tip: '个案处理，不需要学' },
+]
+function pickTag(v: string) {
+  dlg.tag = dlg.tag === v ? '' : v
+  if (dlg.tag === 'misread' || dlg.tag === 'exception') dlg.learn = false
+  else if (dlg.tag) dlg.learn = true
 }
 const agrees = computed(() => c.value?.status === 'pending_confirm' && dlg.decision === suggestion.value)
 const dlgHint = computed(() => {
@@ -103,7 +144,8 @@ const dlgHint = computed(() => {
 async function submitHuman() {
   dlg.busy = true
   try {
-    const r = await api.human(props.no, { decision: dlg.decision, comment: dlg.comment, reviewer: reviewer.value })
+    const r = await api.human(props.no, { decision: dlg.decision, comment: dlg.comment, reviewer: reviewer.value,
+      tag: disagrees.value && dlg.tag ? dlg.tag : null, learn: dlg.learn })
     ElMessage.success(r.changed_status ? `已${DECISION_LABEL[dlg.decision]}` : '已记录你的意见（单据状态不变）')
     dlg.open = false
     await load()
@@ -207,7 +249,10 @@ watch(tourNonce, () => (tour.value = true))
             <div class="b-title">{{ lastHuman && lastHuman.comment !== '同意初审建议' ? lastHuman.comment : review.headline }}</div>
           </div>
           <el-button size="small" @click="decide(c.status === 'approved' ? 'reject' : 'approve')">补充意见</el-button>
-          <el-button size="small" text @click="resetClaim">重置为待初审</el-button>
+          <el-dropdown trigger="click" @command="resetClaim">
+            <el-button size="small" text>更多 ▾</el-button>
+            <template #dropdown><el-dropdown-menu><el-dropdown-item command="reset">恢复为待初审（演示用）</el-dropdown-item></el-dropdown-menu></template>
+          </el-dropdown>
         </template>
       </div>
 
@@ -351,9 +396,17 @@ watch(tourNonce, () => (tour.value = true))
           </el-radio-group>
         </el-form-item>
         <el-form-item label="理由">
-          <el-input v-model="dlg.comment" type="textarea" :rows="3" maxlength="1000"
+          <el-input v-model="dlg.comment" type="textarea" :rows="dlg.comment.includes('\n') ? 5 : 3" maxlength="1000"
                     :placeholder="agrees ? '选填' : '例如：酒店和出差目的地不在一个城市，驳回'" />
-          <div class="muted small dlg-hint">{{ dlgHint }}</div>
+          <div class="muted small dlg-hint">{{ dlg.comment && dlg.comment === draftText ? '已按发现的问题起草，可以直接修改。' : '' }}{{ dlgHint }}</div>
+        </el-form-item>
+        <el-form-item v-if="disagrees" label="原因">
+          <div class="tags">
+            <el-tooltip v-for="t in TAGS" :key="t.v" :content="t.tip" placement="top">
+              <el-check-tag :checked="dlg.tag === t.v" @change="pickTag(t.v)">{{ t.label }}</el-check-tag>
+            </el-tooltip>
+          </div>
+          <el-checkbox v-model="dlg.learn" class="learn">交给系统学习（分析原因，必要时总结成经验，验证后用于以后的初审）</el-checkbox>
         </el-form-item>
         <el-form-item label="复核人"><el-input v-model="reviewer" style="width: 160px" /></el-form-item>
       </el-form>
@@ -399,6 +452,9 @@ watch(tourNonce, () => (tour.value = true))
 .placeholder .ph-row .muted { font-weight: 400; font-size: 13px; }
 .placeholder .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #c0c4cc; align-self: center; }
 .dlg-hint { line-height: 1.6; margin-top: 6px; }
+.tags { display: flex; gap: 8px; flex-wrap: wrap; }
+.learn { margin-top: 6px; }
+.learn :deep(.el-checkbox__label) { font-size: 12px; color: var(--fa-text-2); white-space: normal; line-height: 1.5; }
 .full { display: flex; align-items: center; margin-top: 4px; margin-left: -8px; }
 .look { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; font-size: 13px; }
 .look .el-button { margin-left: 0; }

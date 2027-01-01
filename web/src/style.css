@@ -3,7 +3,7 @@
   --fa-border: #e4e7ed;
   --fa-text-2: #606266;
   --fa-text-3: #909399;
-  --fa-header: #1f2d3d;
+  --fa-header: #1b2636;
 }
 
 * { box-sizing: border-box; }
@@ -15,7 +15,11 @@ body {
   font-size: 14px;
 }
 
-.page { max-width: 1600px; margin: 0 auto; padding: 20px 24px 40px; }
+.page { max-width: 1680px; padding: 20px 24px 40px; }
+.num { font-variant-numeric: tabular-nums; }
+.amount { font-variant-numeric: tabular-nums; }
+.amount.big { font-weight: 600; color: #1f2d3d; }
+.toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .page-title { font-size: 20px; font-weight: 600; margin: 0 0 16px; }
 .card { background: #fff; border: 1px solid var(--fa-border); border-radius: 8px; padding: 16px 18px; }
 .card + .card { margin-top: 16px; }
